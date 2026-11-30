@@ -1,0 +1,5 @@
+{
+  "network_url": "wss://xrplcluster.com", 
+  "buy_amount_xrp": 10,
+  "profit_targets": [2.0, 3.0]
+}
