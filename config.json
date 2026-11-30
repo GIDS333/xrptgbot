@@ -1,5 +1,7 @@
 {
-  "network_url": "wss://xrplcluster.com", 
-  "buy_amount_xrp": 10,
+  "network_url": "wss://xrplcluster.com",
+  "buy_amount_usd": 10.0,
+  "buy_amount_xrp": 10.0,
+  "use_usd_size": true,
   "profit_targets": [2.0, 3.0]
 }

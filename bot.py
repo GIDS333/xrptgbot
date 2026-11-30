@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""XRPL Token Sniper Bot — with Telegram Control Panel & Quick Menu
+"""XRPL Token Sniper Bot — with USD Buy Size & Telegram Control Panel
 
 Monitors the XRPL WebSocket stream for new AMM pool creations (token launches).
 On detection it can auto-buy, monitor price, and auto-sell at a profit target.
-Interactive Telegram Menu with 1-tap buttons & fast native commands.
+Supports setting buy size in USD ($5, $10, $25, etc.) with real-time conversion.
 
 Commands:
-  /start    — quick interactive control menu with buttons
+  /start    — quick interactive control menu with 1-tap buttons
+  /size X   — set buy size in USD (e.g. /size 10 or /size 25)
   /check    — real health checks (ping, websocket, balance, last tx)
   /status   — bot state overview & stats
   /pause    — pause auto-sniping
@@ -26,8 +27,9 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
+import httpx
 from dotenv import load_dotenv
 
 # XRPL imports
@@ -60,7 +62,9 @@ with open(CONFIG_PATH) as _f:
 
 NETWORK_URL: str = CONFIG["network_url"]
 HTTP_URL: str = NETWORK_URL.replace("wss://", "https://").replace("ws://", "http://")
-_buy_amount_xrp: float = float(CONFIG.get("buy_amount_xrp", 10))
+_buy_amount_usd: float = float(CONFIG.get("buy_amount_usd", 10.0))
+_buy_amount_xrp: float = float(CONFIG.get("buy_amount_xrp", 10.0))
+_use_usd_size: bool = bool(CONFIG.get("use_usd_size", True))
 _profit_targets: List[float] = CONFIG.get("profit_targets", [2.0])
 
 wallet = Wallet.from_seed(SEED)
@@ -72,6 +76,28 @@ if not TELEGRAM_BOT_TOKEN:
     print("⚠️  TELEGRAM_BOT_TOKEN not set — Telegram commands disabled.")
 
 # ---------------------------------------------------------------------------
+# Live XRP/USD Price Cache
+# ---------------------------------------------------------------------------
+_cached_xrp_price: float = 1.0
+_cached_price_time: float = 0.0
+
+async def get_xrp_usd_price() -> float:
+    """Fetch live XRP price in USD (cached for 60 seconds)."""
+    global _cached_xrp_price, _cached_price_time
+    now = time.time()
+    if now - _cached_price_time < 60 and _cached_xrp_price > 0.01:
+        return _cached_xrp_price
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            r = await client.get("https://api.coingecko.com/api/v3/simple/price?ids=ripple&vs_currencies=usd")
+            if r.status_code == 200:
+                _cached_xrp_price = float(r.json()["ripple"]["usd"])
+                _cached_price_time = now
+    except Exception as e:
+        print(f"Price fetch fallback: {e}")
+    return _cached_xrp_price
+
+# ---------------------------------------------------------------------------
 # Shared bot state
 # ---------------------------------------------------------------------------
 class BotState:
@@ -79,12 +105,22 @@ class BotState:
         self.sniper_active: bool = True
         self.ws_connected: bool = False
         self.snipe_count: int = 0
+        self.buy_amount_usd: float = _buy_amount_usd
         self.buy_amount_xrp: float = _buy_amount_xrp
+        self.use_usd_size: bool = _use_usd_size
         self.profit_targets: List[float] = list(_profit_targets)
         self.last_tx_hash: Optional[str] = None
         self.rpc_client: Optional[AsyncJsonRpcClient] = None
         self.ws_client: Optional[AsyncWebsocketClient] = None
         self.start_time: float = time.time()
+
+    async def get_current_buy_size(self) -> Tuple[float, str]:
+        """Returns (amount_xrp, display_label)."""
+        if self.use_usd_size:
+            price = await get_xrp_usd_price()
+            amount_xrp = round(self.buy_amount_usd / max(price, 0.01), 4)
+            return amount_xrp, f"${self.buy_amount_usd:.2f} (~{amount_xrp:.2f} XRP @ ${price:.3f})"
+        return self.buy_amount_xrp, f"{self.buy_amount_xrp:.2f} XRP"
 
     @property
     def profit_pct(self) -> str:
@@ -126,6 +162,12 @@ def get_control_keyboard():
         ],
         [sniper_btn],
         [
+            InlineKeyboardButton("💵 $5", callback_data="size_5"),
+            InlineKeyboardButton("💵 $10", callback_data="size_10"),
+            InlineKeyboardButton("💵 $25", callback_data="size_25"),
+            InlineKeyboardButton("💵 $50", callback_data="size_50")
+        ],
+        [
             InlineKeyboardButton("🎯 Target: +100%", callback_data="target_100"),
             InlineKeyboardButton("🎯 Target: +200%", callback_data="target_200")
         ]
@@ -146,10 +188,12 @@ async def send_telegram(message: str):
 # ---------------------------------------------------------------------------
 async def buy_token(client, currency: str, issuer: str,
                     amount_xrp: Optional[float] = None) -> str:
-    xrp = amount_xrp if amount_xrp is not None else state.buy_amount_xrp
+    if amount_xrp is None:
+        amount_xrp, _ = await state.get_current_buy_size()
+
     offer = OfferCreate(
         account=wallet.classic_address,
-        taker_gets={"currency": "XRP", "value": str(xrp)},
+        taker_gets={"currency": "XRP", "value": str(amount_xrp)},
         taker_pays={"currency": currency, "issuer": issuer, "value": "0"},
         flags=OfferCreateFlag.TF_IMMEDIATE_OR_CANCEL,
     )
@@ -174,7 +218,7 @@ async def sell_token(client, currency: str, issuer: str) -> str:
     return tx_hash
 
 async def get_price(client, currency: str, issuer: str) -> float:
-    return state.buy_amount_xrp
+    return 10.0
 
 async def monitor_and_sell(client, currency: str, issuer: str):
     entry_price = await get_price(client, currency, issuer)
@@ -216,11 +260,13 @@ async def handle_new_token(tx: Dict[str, Any], seen: set):
 
     print(f"🚀 New token: {currency}  issuer={issuer[:8]}...")
 
+    amount_xrp, size_label = await state.get_current_buy_size()
     link = f"https://xrpdex.fun/{currency}/{issuer}"
     notif = (f"🚀 <b>New Token Launch!</b>\n"
              f"<b>Name:</b> {currency}\n"
              f"<b>Issuer:</b> <code>{issuer}</code>\n"
              f"<b>Link:</b> {link}\n"
+             f"<b>Buy Size:</b> {size_label}\n"
              f"<b>Sniper:</b> {'🟢 Buying...' if state.sniper_active else '⏸ Paused'}")
     await send_telegram(notif)
 
@@ -235,10 +281,10 @@ async def handle_new_token(tx: Dict[str, Any], seen: set):
         return
 
     try:
-        tx_hash = await buy_token(client, currency, issuer)
+        tx_hash = await buy_token(client, currency, issuer, amount_xrp=amount_xrp)
         state.snipe_count += 1
-        print(f"✅ Bought {currency} — tx {tx_hash}")
-        await send_telegram(f"✅ <b>Sniped {currency}</b> for {state.buy_amount_xrp} XRP\n"
+        print(f"✅ Bought {currency} ({size_label}) — tx {tx_hash}")
+        await send_telegram(f"✅ <b>Sniped {currency}</b> for {size_label}\n"
                             f"Tx: <code>{tx_hash}</code>")
         asyncio.create_task(monitor_and_sell(client, currency, issuer))
     except Exception as e:
@@ -290,7 +336,9 @@ async def check_wallet_balance() -> str:
         rpc = state.rpc_client or AsyncJsonRpcClient(HTTP_URL)
         drops = await get_balance(wallet.classic_address, rpc)
         xrp = int(drops) / 1_000_000
-        return f"Wallet: 💰 {xrp:.4f} XRP"
+        price = await get_xrp_usd_price()
+        usd_val = xrp * price
+        return f"Wallet: 💰 {xrp:.4f} XRP (~${usd_val:.2f})"
     except Exception as e:
         err_str = str(e)
         if "actNotFound" in err_str or "Account not found" in err_str:
@@ -314,29 +362,60 @@ async def check_last_tx() -> str:
 # Telegram command & callback handlers
 # ---------------------------------------------------------------------------
 async def cmd_start(update, context):
+    _, size_label = await state.get_current_buy_size()
+    price = await get_xrp_usd_price()
     text = (
         "⚡ <b>XRP Sniper Control Panel</b>\n\n"
         f"• <b>Status:</b> {'🟢 Active' if state.sniper_active else '⏸ Paused'}\n"
+        f"• <b>Buy Size:</b> <b>{size_label}</b>\n"
         f"• <b>Target:</b> <b>+{int((state.profit_targets[0]-1)*100)}%</b>\n"
-        f"• <b>Buy Size:</b> <b>{state.buy_amount_xrp} XRP</b>\n"
+        f"• <b>XRP Price:</b> <b>${price:.3f}</b>\n"
         f"• <b>Wallet:</b> <code>{wallet.classic_address}</code>\n\n"
         "Tap a button for instant action:"
     )
     await update.message.reply_text(text, reply_markup=get_control_keyboard(), parse_mode="HTML")
+
+async def cmd_size(update, context):
+    """Change buy size in USD: /size 10 or /size 25"""
+    args = context.args
+    if not args:
+        _, size_label = await state.get_current_buy_size()
+        await update.message.reply_text(
+            f"<b>Current Buy Size:</b> {size_label}\n\n"
+            f"To change, send: <code>/size 10</code> ($10 USD) or tap a button below:",
+            reply_markup=get_control_keyboard(),
+            parse_mode="HTML"
+        )
+        return
+    raw = args[0].replace("$", "").lower()
+    try:
+        val = float(raw)
+        state.buy_amount_usd = val
+        state.use_usd_size = True
+        price = await get_xrp_usd_price()
+        xrp_equiv = round(val / max(price, 0.01), 2)
+        await update.message.reply_text(
+            f"💵 Buy size set to <b>${val:.2f} USD</b> (~{xrp_equiv} XRP @ ${price:.3f})",
+            reply_markup=get_control_keyboard(),
+            parse_mode="HTML"
+        )
+    except ValueError:
+        await update.message.reply_text("❌ Please enter a valid number (e.g. /size 10 or /size 25).")
 
 async def cmd_status(update, context):
     uptime = int(time.time() - state.start_time)
     h, m, s = uptime // 3600, (uptime % 3600) // 60, uptime % 60
     sniper_icon = "🟢 Active" if state.sniper_active else "⏸ Paused"
     ws_icon     = "✅ Connected" if state.ws_connected else "❌ Disconnected"
+    _, size_label = await state.get_current_buy_size()
     text = (
         f"<b>📊 XRP Sniper Status</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"• Sniper: {sniper_icon}\n"
         f"• Stream: {ws_icon}\n"
         f"• Sniped: <b>{state.snipe_count} tokens</b>\n"
-        f"• Target: <b>{state.profit_pct}</b>\n"
-        f"• Buy Size: <b>{state.buy_amount_xrp} XRP</b>\n"
+        f"• Buy Size: <b>{size_label}</b>\n"
+        f"• Profit Target: <b>{state.profit_pct}</b>\n"
         f"• Wallet: <code>{wallet.classic_address}</code>\n"
         f"• Uptime: {h:02d}h {m:02d}m {s:02d}s"
     )
@@ -384,34 +463,49 @@ async def cmd_check(update, context):
     bal_line  = await check_wallet_balance()
     tx_line   = await check_last_tx()
     sniper_state = "🟢 Active" if state.sniper_active else "⏸ Paused"
-    target_line  = f"Sniper: {sniper_state} | Target: {state.profit_pct}"
+    _, size_label = await state.get_current_buy_size()
+    target_line  = f"Sniper: {sniper_state} | Size: {size_label} | Target: {state.profit_pct}"
 
     report = "\n".join([ping_line, ws_line, bal_line, tx_line, target_line])
     await update.message.reply_text(f"<pre>{report}</pre>", reply_markup=get_control_keyboard(), parse_mode="HTML")
 
 async def cmd_buy(update, context):
     args = context.args
-    if len(args) < 3:
+    if len(args) < 2:
         await update.message.reply_text(
-            "<b>Usage:</b> <code>/buy TOKEN ISSUER AMOUNT</code>\nExample: <code>/buy MAG r... 10</code>",
+            "<b>Usage:</b> <code>/buy TOKEN ISSUER [AMOUNT_USD or XRP]</code>\n"
+            "Example: <code>/buy MAG r... 10</code> (buys $10 USD worth)",
             parse_mode="HTML"
         )
         return
     currency, issuer = args[0].upper(), args[1]
-    try:
-        amount = float(args[2])
-    except ValueError:
-        await update.message.reply_text("❌ Amount must be a number.")
-        return
+    amount_xrp = None
+    if len(args) >= 3:
+        raw = args[2].replace("$", "")
+        try:
+            val = float(raw)
+            if "$" in args[2] or state.use_usd_size:
+                price = await get_xrp_usd_price()
+                amount_xrp = round(val / max(price, 0.01), 4)
+            else:
+                amount_xrp = val
+        except ValueError:
+            await update.message.reply_text("❌ Amount must be a number.")
+            return
+
     client = state.ws_client or state.rpc_client
     if client is None:
         await update.message.reply_text("❌ Client not ready.")
         return
-    await update.message.reply_text(f"⏳ Buying {amount} XRP of {currency}...")
+
+    if amount_xrp is None:
+        amount_xrp, _ = await state.get_current_buy_size()
+
+    await update.message.reply_text(f"⏳ Buying {amount_xrp:.2f} XRP of {currency}...")
     try:
-        tx_hash = await buy_token(client, currency, issuer, amount_xrp=amount)
+        tx_hash = await buy_token(client, currency, issuer, amount_xrp=amount_xrp)
         await update.message.reply_text(
-            f"✅ <b>Buy Submitted!</b>\nToken: {currency}\nTx: <code>{tx_hash}</code>",
+            f"✅ <b>Buy Submitted!</b>\nToken: {currency}\nAmount: {amount_xrp:.2f} XRP\nTx: <code>{tx_hash}</code>",
             parse_mode="HTML"
         )
     except Exception as e:
@@ -451,7 +545,8 @@ async def on_callback(update, context):
         bal_line  = await check_wallet_balance()
         tx_line   = await check_last_tx()
         sniper_state = "🟢 Active" if state.sniper_active else "⏸ Paused"
-        target_line  = f"Sniper: {sniper_state} | Target: {state.profit_pct}"
+        _, size_label = await state.get_current_buy_size()
+        target_line  = f"Sniper: {sniper_state} | Size: {size_label} | Target: {state.profit_pct}"
         report = "\n".join([ping_line, ws_line, bal_line, tx_line, target_line])
         await query.message.reply_text(f"<pre>{report}</pre>", reply_markup=get_control_keyboard(), parse_mode="HTML")
 
@@ -460,14 +555,15 @@ async def on_callback(update, context):
         h, m, s = uptime // 3600, (uptime % 3600) // 60, uptime % 60
         sniper_icon = "🟢 Active" if state.sniper_active else "⏸ Paused"
         ws_icon     = "✅ Connected" if state.ws_connected else "❌ Disconnected"
+        _, size_label = await state.get_current_buy_size()
         text = (
             f"<b>📊 XRP Sniper Status</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"• Sniper: {sniper_icon}\n"
             f"• Stream: {ws_icon}\n"
             f"• Sniped: <b>{state.snipe_count} tokens</b>\n"
+            f"• Buy Size: <b>{size_label}</b>\n"
             f"• Target: <b>{state.profit_pct}</b>\n"
-            f"• Buy Size: <b>{state.buy_amount_xrp} XRP</b>\n"
             f"• Wallet: <code>{wallet.classic_address}</code>\n"
             f"• Uptime: {h:02d}h {m:02d}m {s:02d}s"
         )
@@ -480,6 +576,18 @@ async def on_callback(update, context):
     elif data == "resume":
         state.sniper_active = True
         await query.message.reply_text("🟢 Sniper <b>active</b>.", reply_markup=get_control_keyboard(), parse_mode="HTML")
+
+    elif data.startswith("size_"):
+        val = float(data.split("_")[1])
+        state.buy_amount_usd = val
+        state.use_usd_size = True
+        price = await get_xrp_usd_price()
+        xrp_equiv = round(val / max(price, 0.01), 2)
+        await query.message.reply_text(
+            f"💵 Buy size set to <b>${val:.0f} USD</b> (~{xrp_equiv} XRP @ ${price:.3f})",
+            reply_markup=get_control_keyboard(),
+            parse_mode="HTML"
+        )
 
     elif data == "target_100":
         state.profit_targets = [2.0]
@@ -495,6 +603,7 @@ async def on_callback(update, context):
 def build_telegram_app():
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start",  cmd_start))
+    app.add_handler(CommandHandler("size",   cmd_size))
     app.add_handler(CommandHandler("check",  cmd_check))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("pause",  cmd_pause))
@@ -516,6 +625,7 @@ async def main():
         # Set native Telegram menu button
         commands = [
             BotCommand("start",  "⚡ Instant Action Menu"),
+            BotCommand("size",   "💵 Set Buy Size in USD (/size 10)"),
             BotCommand("check",  "🩺 Live Health Check"),
             BotCommand("status", "📊 Bot Status & Stats"),
             BotCommand("pause",  "⏸ Pause Sniper"),
@@ -546,7 +656,7 @@ def print_usage():
     print(
         "Usage:\n"
         "  python bot.py run                        — start sniper + Telegram bot\n"
-        "  python bot.py buy <CURRENCY> <ISSUER> <XRP_AMOUNT>\n"
+        "  python bot.py buy <CURRENCY> <ISSUER> <AMOUNT>\n"
         "  python bot.py sell <CURRENCY> <ISSUER>\n"
     )
 
