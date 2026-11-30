@@ -1,0 +1,8 @@
+{
+  "name": "xrptgbot",
+  "version": "1.0.0",
+  "description": "XRPL Token Sniper Bot with Telegram Control Panel",
+  "scripts": {
+    "start": "./venv/bin/python3 bot.py run"
+  }
+}
