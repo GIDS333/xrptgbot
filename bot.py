@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""XRPL Token Sniper Bot — with Universal Command & Natural Language Recognition
+"""XRPL Token Sniper Bot — with USD Balance & Universal Command Recognition
 
 Monitors the XRPL WebSocket stream for new AMM pool creations (token launches).
 On detection it can auto-buy, monitor price, and auto-sell at a profit target.
+Shows XRP balance in USD with real-time conversion.
 Understands ANY input sent: slash commands, plain text, numbers, dollar amounts,
 status queries, or typo variations.
 
 Commands & Triggers:
-  /start, menu, help       — interactive control menu
-  /check, check, test, ping — real health checks
-  /status, status, balance — bot stats & wallet balance
+  /start, menu, help       — interactive control menu with 1-tap buttons
+  /balance, bal, wallet    — XRP balance in USD & address info
+  /check, check, test, ping — live health checks
+  /status, status, stats   — bot state overview & stats
   /pause, pause, stop      — pause auto-sniping
   /resume, resume, start   — resume auto-sniping
   /size X, $10, size 25    — change buy size in USD
@@ -129,6 +131,27 @@ class BotState:
 state = BotState()
 
 # ---------------------------------------------------------------------------
+# Wallet Balance in USD Helper
+# ---------------------------------------------------------------------------
+async def get_wallet_balance_details() -> Tuple[float, float, float, str]:
+    """Returns (xrp_amount, usd_value, xrp_price, display_string)"""
+    price = await get_xrp_usd_price()
+    try:
+        rpc = state.rpc_client or AsyncJsonRpcClient(HTTP_URL)
+        drops = await get_balance(wallet.classic_address, rpc)
+        xrp = int(drops) / 1_000_000
+        usd_val = xrp * price
+        display = f"💰 <b>{xrp:.4f} XRP</b> (~<b>${usd_val:.2f} USD</b>)"
+        return xrp, usd_val, price, display
+    except Exception as e:
+        err_str = str(e)
+        if "actNotFound" in err_str or "Account not found" in err_str:
+            display = "💰 <b>0.0000 XRP</b> ($0.00 USD) <i>[Needs min 10 XRP to activate]</i>"
+            return 0.0, 0.0, price, display
+        display = f"💰 <b>Balance Error:</b> {e}"
+        return 0.0, 0.0, price, display
+
+# ---------------------------------------------------------------------------
 # Persistence helpers
 # ---------------------------------------------------------------------------
 def load_seen_tokens() -> set:
@@ -156,10 +179,13 @@ def get_control_keyboard():
     )
     keyboard = [
         [
-            InlineKeyboardButton("🩺 Health Check", callback_data="check"),
-            InlineKeyboardButton("📊 Bot Status", callback_data="status")
+            InlineKeyboardButton("💰 Balance in USD", callback_data="balance"),
+            InlineKeyboardButton("🩺 Health Check", callback_data="check")
         ],
-        [sniper_btn],
+        [
+            InlineKeyboardButton("📊 Bot Status", callback_data="status"),
+            sniper_btn
+        ],
         [
             InlineKeyboardButton("💵 $5", callback_data="size_5"),
             InlineKeyboardButton("💵 $10", callback_data="size_10"),
@@ -293,22 +319,26 @@ async def ws_listener():
     seen = load_seen_tokens()
     state.rpc_client = AsyncJsonRpcClient(HTTP_URL)
 
-    async with AsyncWebsocketClient(NETWORK_URL) as ws:
-        state.ws_client  = ws
-        state.ws_connected = True
+    while True:
+        try:
+            async with AsyncWebsocketClient(NETWORK_URL) as ws:
+                state.ws_client  = ws
+                state.ws_connected = True
 
-        await ws.send(Subscribe(streams=[StreamParameter.TRANSACTIONS]))
-        print(f"🔗 WebSocket connected to {NETWORK_URL}")
-        print("👀 Watching for new AMM pools...")
+                await ws.send(Subscribe(streams=[StreamParameter.TRANSACTIONS]))
+                print(f"🔗 WebSocket connected to {NETWORK_URL}")
+                print("👀 Watching for new AMM pools...")
 
-        async for message in ws:
-            if message.get("type") != "transaction" or "transaction" not in message:
-                continue
-            tx = message["transaction"]
-            if tx.get("TransactionType") == "AMMCreate":
-                asyncio.create_task(handle_new_token(tx, seen))
-
-    state.ws_connected = False
+                async for message in ws:
+                    if message.get("type") != "transaction" or "transaction" not in message:
+                        continue
+                    tx = message["transaction"]
+                    if tx.get("TransactionType") == "AMMCreate":
+                        asyncio.create_task(handle_new_token(tx, seen))
+        except Exception as e:
+            state.ws_connected = False
+            print(f"⚠️  WebSocket connection dropped: {e}. Reconnecting in 4s...")
+            await asyncio.sleep(4)
 
 # ---------------------------------------------------------------------------
 # /check health sub-routines
@@ -330,20 +360,6 @@ async def check_websocket() -> str:
         return "WebSocket: ✅ Connected"
     return "WebSocket: ❌ Not connected"
 
-async def check_wallet_balance() -> str:
-    try:
-        rpc = state.rpc_client or AsyncJsonRpcClient(HTTP_URL)
-        drops = await get_balance(wallet.classic_address, rpc)
-        xrp = int(drops) / 1_000_000
-        price = await get_xrp_usd_price()
-        usd_val = xrp * price
-        return f"Wallet: 💰 {xrp:.4f} XRP (~${usd_val:.2f})"
-    except Exception as e:
-        err_str = str(e)
-        if "actNotFound" in err_str or "Account not found" in err_str:
-            return f"Wallet: 0.0000 XRP (Need min 10 XRP to activate)"
-        return f"Wallet Balance: ❌ {e}"
-
 async def check_last_tx() -> str:
     if not state.last_tx_hash:
         return "Last Tx: ℹ️ None yet"
@@ -362,15 +378,30 @@ async def check_last_tx() -> str:
 # ---------------------------------------------------------------------------
 async def cmd_start(update, context):
     _, size_label = await state.get_current_buy_size()
-    price = await get_xrp_usd_price()
+    _, _, price, bal_str = await get_wallet_balance_details()
     text = (
         "⚡ <b>XRP Sniper Control Panel</b>\n\n"
+        f"• <b>Balance:</b> {bal_str}\n"
         f"• <b>Status:</b> {'🟢 Active' if state.sniper_active else '⏸ Paused'}\n"
         f"• <b>Buy Size:</b> <b>{size_label}</b>\n"
         f"• <b>Target:</b> <b>+{int((state.profit_targets[0]-1)*100)}%</b>\n"
-        f"• <b>XRP Price:</b> <b>${price:.3f}</b>\n"
+        f"• <b>XRP Price:</b> <b>${price:.3f} USD</b>\n"
         f"• <b>Wallet:</b> <code>{wallet.classic_address}</code>\n\n"
         "Tap a button or type anything to control:"
+    )
+    await update.message.reply_text(text, reply_markup=get_control_keyboard(), parse_mode="HTML")
+
+async def cmd_balance(update, context):
+    """Show detailed XRP balance in USD."""
+    xrp, usd_val, price, bal_str = await get_wallet_balance_details()
+    text = (
+        "<b>💰 XRP Wallet Balance in USD</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>XRP Balance:</b> <code>{xrp:.4f} XRP</code>\n"
+        f"• <b>USD Value:</b> <b>${usd_val:.2f} USD</b>\n"
+        f"• <b>Live XRP Price:</b> <b>${price:.3f} USD</b>\n"
+        f"• <b>Address:</b> <code>{wallet.classic_address}</code>\n\n"
+        "<i>To deposit, send XRP to the address above.</i>"
     )
     await update.message.reply_text(text, reply_markup=get_control_keyboard(), parse_mode="HTML")
 
@@ -406,9 +437,11 @@ async def cmd_status(update, context):
     sniper_icon = "🟢 Active" if state.sniper_active else "⏸ Paused"
     ws_icon     = "✅ Connected" if state.ws_connected else "❌ Disconnected"
     _, size_label = await state.get_current_buy_size()
+    _, _, _, bal_str = await get_wallet_balance_details()
     text = (
         f"<b>📊 XRP Sniper Status</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Balance: {bal_str}\n"
         f"• Sniper: {sniper_icon}\n"
         f"• Stream: {ws_icon}\n"
         f"• Sniped: <b>{state.snipe_count} tokens</b>\n"
@@ -458,7 +491,8 @@ async def cmd_target(update, context):
 async def cmd_check(update, context):
     ping_line = await check_xrpl_ping()
     ws_line   = await check_websocket()
-    bal_line  = await check_wallet_balance()
+    xrp, usd_val, price, _ = await get_wallet_balance_details()
+    bal_line  = f"Wallet: {xrp:.4f} XRP (~${usd_val:.2f} USD)"
     tx_line   = await check_last_tx()
     sniper_state = "🟢 Active" if state.sniper_active else "⏸ Paused"
     _, size_label = await state.get_current_buy_size()
@@ -536,7 +570,6 @@ async def cmd_sell(update, context):
 # Universal Natural Language & Flexible Message Parser
 # ---------------------------------------------------------------------------
 async def handle_any_message(update, context):
-    """Understands any plain-text message, slash command, number, or keyword."""
     if not update.message or not update.message.text:
         return
 
@@ -546,32 +579,37 @@ async def handle_any_message(update, context):
     parts = clean.split()
     cmd = parts[0] if parts else ""
 
-    # 1. Health / Working checks
+    # 1. Balance in USD queries
+    if any(k in text for k in ["balance", "bal", "funds", "how much", "my money", "usd balance", "xrp balance"]):
+        await cmd_balance(update, context)
+        return
+
+    # 2. Health / Working checks
     if any(k in text for k in ["check", "ping", "alive", "working", "health", "test", "is it working"]):
         await cmd_check(update, context)
         return
 
-    # 2. Status / Stats / Balance / Info
-    if any(k in text for k in ["status", "stat", "stats", "balance", "wallet", "info", "uptime", "how much"]):
+    # 3. Status / Stats / Info
+    if any(k in text for k in ["status", "stat", "stats", "info", "uptime"]):
         await cmd_status(update, context)
         return
 
-    # 3. Pause / Stop
+    # 4. Pause / Stop
     if any(k in text for k in ["pause", "stop", "halt", "disable", "turn off", "freeze"]):
         await cmd_pause(update, context)
         return
 
-    # 4. Resume / Play / Continue
+    # 5. Resume / Play / Continue
     if any(k in text for k in ["resume", "unpause", "enable", "turn on", "continue", "go"]):
         await cmd_resume(update, context)
         return
 
-    # 5. Start / Menu / Help
+    # 6. Start / Menu / Help
     if any(k in text for k in ["start", "menu", "help", "commands", "hi", "hello", "hey"]):
         await cmd_start(update, context)
         return
 
-    # 6. Dollar amounts / Buy size (e.g. "$10", "10$", "size 25", "$50", "buy size 15")
+    # 7. Dollar amounts / Buy size (e.g. "$10", "10$", "size 25", "$50", "buy size 15")
     if text.startswith("$") or text.endswith("$") or "size" in text or "usd" in text:
         num_str = "".join(c for c in text if c.isdigit() or c == ".")
         if num_str:
@@ -582,7 +620,7 @@ async def handle_any_message(update, context):
             except Exception:
                 pass
 
-    # 7. Profit Targets (e.g. "100%", "200%", "target 100", "target 200", "100", "200")
+    # 8. Profit Targets (e.g. "100%", "200%", "target 100", "target 200", "100", "200")
     if "100" in text and ("target" in text or "%" in text or text == "100"):
         context.args = ["100"]
         await cmd_target(update, context)
@@ -592,22 +630,24 @@ async def handle_any_message(update, context):
         await cmd_target(update, context)
         return
 
-    # 8. Plain manual buy (e.g. "buy TOKEN ISSUER AMOUNT")
+    # 9. Plain manual buy (e.g. "buy TOKEN ISSUER AMOUNT")
     if cmd == "buy" and len(parts) >= 2:
         context.args = parts[1:]
         await cmd_buy(update, context)
         return
 
-    # 9. Plain manual sell (e.g. "sell TOKEN ISSUER")
+    # 10. Plain manual sell (e.g. "sell TOKEN ISSUER")
     if cmd == "sell" and len(parts) >= 2:
         context.args = parts[1:]
         await cmd_sell(update, context)
         return
 
-    # 10. Fallback: acknowledge & provide quick 1-tap menu
+    # 11. Fallback: acknowledge & provide quick 1-tap menu
     _, size_label = await state.get_current_buy_size()
+    _, _, _, bal_str = await get_wallet_balance_details()
     reply = (
         f"⚡ <b>Ready!</b> Received: <code>{raw}</code>\n\n"
+        f"• <b>Balance:</b> {bal_str}\n"
         f"• <b>Sniper:</b> {'🟢 Active' if state.sniper_active else '⏸ Paused'}\n"
         f"• <b>Buy Size:</b> <b>{size_label}</b>\n"
         f"• <b>Target:</b> <b>+{int((state.profit_targets[0]-1)*100)}%</b>\n\n"
@@ -623,10 +663,24 @@ async def on_callback(update, context):
     await query.answer()
     data = query.data
 
-    if data == "check":
+    if data == "balance":
+        xrp, usd_val, price, _ = await get_wallet_balance_details()
+        text = (
+            "<b>💰 XRP Wallet Balance in USD</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>XRP Balance:</b> <code>{xrp:.4f} XRP</code>\n"
+            f"• <b>USD Value:</b> <b>${usd_val:.2f} USD</b>\n"
+            f"• <b>Live XRP Price:</b> <b>${price:.3f} USD</b>\n"
+            f"• <b>Address:</b> <code>{wallet.classic_address}</code>\n\n"
+            "<i>To deposit, send XRP to the address above.</i>"
+        )
+        await query.message.reply_text(text, reply_markup=get_control_keyboard(), parse_mode="HTML")
+
+    elif data == "check":
         ping_line = await check_xrpl_ping()
         ws_line   = await check_websocket()
-        bal_line  = await check_wallet_balance()
+        xrp, usd_val, _, _ = await get_wallet_balance_details()
+        bal_line  = f"Wallet: {xrp:.4f} XRP (~${usd_val:.2f} USD)"
         tx_line   = await check_last_tx()
         sniper_state = "🟢 Active" if state.sniper_active else "⏸ Paused"
         _, size_label = await state.get_current_buy_size()
@@ -640,9 +694,11 @@ async def on_callback(update, context):
         sniper_icon = "🟢 Active" if state.sniper_active else "⏸ Paused"
         ws_icon     = "✅ Connected" if state.ws_connected else "❌ Disconnected"
         _, size_label = await state.get_current_buy_size()
+        _, _, _, bal_str = await get_wallet_balance_details()
         text = (
             f"<b>📊 XRP Sniper Status</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"• Balance: {bal_str}\n"
             f"• Sniper: {sniper_icon}\n"
             f"• Stream: {ws_icon}\n"
             f"• Sniped: <b>{state.snipe_count} tokens</b>\n"
@@ -687,16 +743,17 @@ async def on_callback(update, context):
 def build_telegram_app():
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
     
-    # Explicit Slash Commands
-    app.add_handler(CommandHandler("start",  cmd_start))
-    app.add_handler(CommandHandler("size",   cmd_size))
-    app.add_handler(CommandHandler("check",  cmd_check))
-    app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("pause",  cmd_pause))
-    app.add_handler(CommandHandler("resume", cmd_resume))
-    app.add_handler(CommandHandler("target", cmd_target))
-    app.add_handler(CommandHandler("buy",    cmd_buy))
-    app.add_handler(CommandHandler("sell",   cmd_sell))
+    # Explicit Commands
+    app.add_handler(CommandHandler("start",   cmd_start))
+    app.add_handler(CommandHandler("balance", cmd_balance))
+    app.add_handler(CommandHandler("size",    cmd_size))
+    app.add_handler(CommandHandler("check",   cmd_check))
+    app.add_handler(CommandHandler("status",  cmd_status))
+    app.add_handler(CommandHandler("pause",   cmd_pause))
+    app.add_handler(CommandHandler("resume",  cmd_resume))
+    app.add_handler(CommandHandler("target",  cmd_target))
+    app.add_handler(CommandHandler("buy",     cmd_buy))
+    app.add_handler(CommandHandler("sell",    cmd_sell))
     
     # 1-Tap Inline Button Clicks
     app.add_handler(CallbackQueryHandler(on_callback))
@@ -716,15 +773,16 @@ async def main():
 
         # Set native Telegram menu button
         commands = [
-            BotCommand("start",  "⚡ Instant Action Menu"),
-            BotCommand("size",   "💵 Set Buy Size in USD (/size 10)"),
-            BotCommand("check",  "🩺 Live Health Check"),
-            BotCommand("status", "📊 Bot Status & Stats"),
-            BotCommand("pause",  "⏸ Pause Sniper"),
-            BotCommand("resume", "🟢 Resume Sniper"),
-            BotCommand("target", "🎯 Change Target (100/200)"),
-            BotCommand("buy",    "🛒 Manual Buy"),
-            BotCommand("sell",   "💰 Manual Sell"),
+            BotCommand("start",   "⚡ Instant Action Menu"),
+            BotCommand("balance", "💰 XRP Balance in USD"),
+            BotCommand("size",    "💵 Set Buy Size in USD (/size 10)"),
+            BotCommand("check",   "🩺 Live Health Check"),
+            BotCommand("status",  "📊 Bot Status & Stats"),
+            BotCommand("pause",   "⏸ Pause Sniper"),
+            BotCommand("resume",  "🟢 Resume Sniper"),
+            BotCommand("target",  "🎯 Change Target (100/200)"),
+            BotCommand("buy",     "🛒 Manual Buy"),
+            BotCommand("sell",    "💰 Manual Sell"),
         ]
         await _tg_app.bot.set_my_commands(commands)
 
