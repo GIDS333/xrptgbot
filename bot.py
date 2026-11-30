@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""XRPL Token Sniper Bot — with USD Buy Size & Telegram Control Panel
+"""XRPL Token Sniper Bot — with Universal Command & Natural Language Recognition
 
 Monitors the XRPL WebSocket stream for new AMM pool creations (token launches).
 On detection it can auto-buy, monitor price, and auto-sell at a profit target.
-Supports setting buy size in USD ($5, $10, $25, etc.) with real-time conversion.
+Understands ANY input sent: slash commands, plain text, numbers, dollar amounts,
+status queries, or typo variations.
 
-Commands:
-  /start    — quick interactive control menu with 1-tap buttons
-  /size X   — set buy size in USD (e.g. /size 10 or /size 25)
-  /check    — real health checks (ping, websocket, balance, last tx)
-  /status   — bot state overview & stats
-  /pause    — pause auto-sniping
-  /resume   — resume auto-sniping
-  /target X — change profit target while running (100 or 200)
-  /buy TOKEN ISSUER AMOUNT — manual buy
-  /sell TOKEN ISSUER       — manual sell
+Commands & Triggers:
+  /start, menu, help       — interactive control menu
+  /check, check, test, ping — real health checks
+  /status, status, balance — bot stats & wallet balance
+  /pause, pause, stop      — pause auto-sniping
+  /resume, resume, start   — resume auto-sniping
+  /size X, $10, size 25    — change buy size in USD
+  /target X, 100%, 200%    — change profit target
+  /buy, buy TOKEN ISSUER   — manual buy
+  /sell, sell TOKEN ISSUER — manual sell
 
 WARNING HIGH RISK DISCLAIMER: Trading on decentralised exchanges involves
 significant risk of loss. Use this software at your own risk.
@@ -42,7 +43,7 @@ from xrpl.wallet import Wallet
 
 # Telegram imports
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler
+from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 
 load_dotenv()
 
@@ -115,7 +116,6 @@ class BotState:
         self.start_time: float = time.time()
 
     async def get_current_buy_size(self) -> Tuple[float, str]:
-        """Returns (amount_xrp, display_label)."""
         if self.use_usd_size:
             price = await get_xrp_usd_price()
             amount_xrp = round(self.buy_amount_usd / max(price, 0.01), 4)
@@ -149,7 +149,6 @@ def save_seen_tokens(tokens: set):
 _tg_app = None
 
 def get_control_keyboard():
-    """Generates clean, instant 1-tap control buttons."""
     sniper_btn = (
         InlineKeyboardButton("⏸ Pause Sniper", callback_data="pause")
         if state.sniper_active
@@ -359,7 +358,7 @@ async def check_last_tx() -> str:
         return f"Last Tx: ❌ {e}"
 
 # ---------------------------------------------------------------------------
-# Telegram command & callback handlers
+# Core Telegram Actions
 # ---------------------------------------------------------------------------
 async def cmd_start(update, context):
     _, size_label = await state.get_current_buy_size()
@@ -371,13 +370,12 @@ async def cmd_start(update, context):
         f"• <b>Target:</b> <b>+{int((state.profit_targets[0]-1)*100)}%</b>\n"
         f"• <b>XRP Price:</b> <b>${price:.3f}</b>\n"
         f"• <b>Wallet:</b> <code>{wallet.classic_address}</code>\n\n"
-        "Tap a button for instant action:"
+        "Tap a button or type anything to control:"
     )
     await update.message.reply_text(text, reply_markup=get_control_keyboard(), parse_mode="HTML")
 
 async def cmd_size(update, context):
-    """Change buy size in USD: /size 10 or /size 25"""
-    args = context.args
+    args = getattr(context, "args", None)
     if not args:
         _, size_label = await state.get_current_buy_size()
         await update.message.reply_text(
@@ -415,7 +413,7 @@ async def cmd_status(update, context):
         f"• Stream: {ws_icon}\n"
         f"• Sniped: <b>{state.snipe_count} tokens</b>\n"
         f"• Buy Size: <b>{size_label}</b>\n"
-        f"• Profit Target: <b>{state.profit_pct}</b>\n"
+        f"• Target: <b>{state.profit_pct}</b>\n"
         f"• Wallet: <code>{wallet.classic_address}</code>\n"
         f"• Uptime: {h:02d}h {m:02d}m {s:02d}s"
     )
@@ -438,12 +436,12 @@ async def cmd_resume(update, context):
     )
 
 async def cmd_target(update, context):
-    args = context.args
+    args = getattr(context, "args", None)
     if not args:
         await update.message.reply_text("Usage: /target 100  or  /target 200", reply_markup=get_control_keyboard())
         return
     try:
-        pct = int(args[0])
+        pct = int(str(args[0]).replace("%", ""))
         if pct not in (100, 200):
             raise ValueError
     except ValueError:
@@ -470,21 +468,21 @@ async def cmd_check(update, context):
     await update.message.reply_text(f"<pre>{report}</pre>", reply_markup=get_control_keyboard(), parse_mode="HTML")
 
 async def cmd_buy(update, context):
-    args = context.args
+    args = getattr(context, "args", [])
     if len(args) < 2:
         await update.message.reply_text(
-            "<b>Usage:</b> <code>/buy TOKEN ISSUER [AMOUNT_USD or XRP]</code>\n"
-            "Example: <code>/buy MAG r... 10</code> (buys $10 USD worth)",
+            "<b>Usage:</b> <code>/buy TOKEN ISSUER [AMOUNT]</code>\n"
+            "Example: <code>/buy MAG r... 10</code> (buys $10 worth)",
             parse_mode="HTML"
         )
         return
     currency, issuer = args[0].upper(), args[1]
     amount_xrp = None
     if len(args) >= 3:
-        raw = args[2].replace("$", "")
+        raw = str(args[2]).replace("$", "")
         try:
             val = float(raw)
-            if "$" in args[2] or state.use_usd_size:
+            if "$" in str(args[2]) or state.use_usd_size:
                 price = await get_xrp_usd_price()
                 amount_xrp = round(val / max(price, 0.01), 4)
             else:
@@ -512,7 +510,7 @@ async def cmd_buy(update, context):
         await update.message.reply_text(f"❌ Buy failed: {e}")
 
 async def cmd_sell(update, context):
-    args = context.args
+    args = getattr(context, "args", [])
     if len(args) < 2:
         await update.message.reply_text(
             "<b>Usage:</b> <code>/sell TOKEN ISSUER</code>\nExample: <code>/sell MAG r...</code>",
@@ -534,6 +532,92 @@ async def cmd_sell(update, context):
     except Exception as e:
         await update.message.reply_text(f"❌ Sell failed: {e}")
 
+# ---------------------------------------------------------------------------
+# Universal Natural Language & Flexible Message Parser
+# ---------------------------------------------------------------------------
+async def handle_any_message(update, context):
+    """Understands any plain-text message, slash command, number, or keyword."""
+    if not update.message or not update.message.text:
+        return
+
+    raw = update.message.text.strip()
+    text = raw.lower()
+    clean = text.lstrip("/").strip()
+    parts = clean.split()
+    cmd = parts[0] if parts else ""
+
+    # 1. Health / Working checks
+    if any(k in text for k in ["check", "ping", "alive", "working", "health", "test", "is it working"]):
+        await cmd_check(update, context)
+        return
+
+    # 2. Status / Stats / Balance / Info
+    if any(k in text for k in ["status", "stat", "stats", "balance", "wallet", "info", "uptime", "how much"]):
+        await cmd_status(update, context)
+        return
+
+    # 3. Pause / Stop
+    if any(k in text for k in ["pause", "stop", "halt", "disable", "turn off", "freeze"]):
+        await cmd_pause(update, context)
+        return
+
+    # 4. Resume / Play / Continue
+    if any(k in text for k in ["resume", "unpause", "enable", "turn on", "continue", "go"]):
+        await cmd_resume(update, context)
+        return
+
+    # 5. Start / Menu / Help
+    if any(k in text for k in ["start", "menu", "help", "commands", "hi", "hello", "hey"]):
+        await cmd_start(update, context)
+        return
+
+    # 6. Dollar amounts / Buy size (e.g. "$10", "10$", "size 25", "$50", "buy size 15")
+    if text.startswith("$") or text.endswith("$") or "size" in text or "usd" in text:
+        num_str = "".join(c for c in text if c.isdigit() or c == ".")
+        if num_str:
+            try:
+                context.args = [num_str]
+                await cmd_size(update, context)
+                return
+            except Exception:
+                pass
+
+    # 7. Profit Targets (e.g. "100%", "200%", "target 100", "target 200", "100", "200")
+    if "100" in text and ("target" in text or "%" in text or text == "100"):
+        context.args = ["100"]
+        await cmd_target(update, context)
+        return
+    if "200" in text and ("target" in text or "%" in text or text == "200"):
+        context.args = ["200"]
+        await cmd_target(update, context)
+        return
+
+    # 8. Plain manual buy (e.g. "buy TOKEN ISSUER AMOUNT")
+    if cmd == "buy" and len(parts) >= 2:
+        context.args = parts[1:]
+        await cmd_buy(update, context)
+        return
+
+    # 9. Plain manual sell (e.g. "sell TOKEN ISSUER")
+    if cmd == "sell" and len(parts) >= 2:
+        context.args = parts[1:]
+        await cmd_sell(update, context)
+        return
+
+    # 10. Fallback: acknowledge & provide quick 1-tap menu
+    _, size_label = await state.get_current_buy_size()
+    reply = (
+        f"⚡ <b>Ready!</b> Received: <code>{raw}</code>\n\n"
+        f"• <b>Sniper:</b> {'🟢 Active' if state.sniper_active else '⏸ Paused'}\n"
+        f"• <b>Buy Size:</b> <b>{size_label}</b>\n"
+        f"• <b>Target:</b> <b>+{int((state.profit_targets[0]-1)*100)}%</b>\n\n"
+        "Tap a button below or send what you'd like to do:"
+    )
+    await update.message.reply_text(reply, reply_markup=get_control_keyboard(), parse_mode="HTML")
+
+# ---------------------------------------------------------------------------
+# Callback Query Handler (Button Taps)
+# ---------------------------------------------------------------------------
 async def on_callback(update, context):
     query = update.callback_query
     await query.answer()
@@ -602,6 +686,8 @@ async def on_callback(update, context):
 # ---------------------------------------------------------------------------
 def build_telegram_app():
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    
+    # Explicit Slash Commands
     app.add_handler(CommandHandler("start",  cmd_start))
     app.add_handler(CommandHandler("size",   cmd_size))
     app.add_handler(CommandHandler("check",  cmd_check))
@@ -611,7 +697,13 @@ def build_telegram_app():
     app.add_handler(CommandHandler("target", cmd_target))
     app.add_handler(CommandHandler("buy",    cmd_buy))
     app.add_handler(CommandHandler("sell",   cmd_sell))
+    
+    # 1-Tap Inline Button Clicks
     app.add_handler(CallbackQueryHandler(on_callback))
+    
+    # Universal Text & Any Unknown Command Handler
+    app.add_handler(MessageHandler(filters.TEXT | filters.COMMAND, handle_any_message))
+    
     return app
 
 async def main():
@@ -637,7 +729,7 @@ async def main():
         await _tg_app.bot.set_my_commands(commands)
 
         await _tg_app.updater.start_polling()
-        print("🤖 Telegram bot menu & polling started.")
+        print("🤖 Telegram bot universal listener & polling started.")
     else:
         print("⚠️  Telegram disabled (no TELEGRAM_BOT_TOKEN).")
 
