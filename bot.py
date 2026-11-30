@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""XRPL Token Sniper Bot — with Telegram Control Panel
+"""XRPL Token Sniper Bot — with Telegram Control Panel & Quick Menu
 
 Monitors the XRPL WebSocket stream for new AMM pool creations (token launches).
 On detection it can auto-buy, monitor price, and auto-sell at a profit target.
-A full Telegram command panel lets you control the bot while it runs.
+Interactive Telegram Menu with 1-tap buttons & fast native commands.
 
 Commands:
-  /status   — bot state overview
-  /pause    — pause auto-sniping (keeps notifications + manual trades)
+  /start    — quick interactive control menu with buttons
+  /check    — real health checks (ping, websocket, balance, last tx)
+  /status   — bot state overview & stats
+  /pause    — pause auto-sniping
   /resume   — resume auto-sniping
   /target X — change profit target while running (100 or 200)
   /buy TOKEN ISSUER AMOUNT — manual buy
   /sell TOKEN ISSUER       — manual sell
-  /check    — real health checks (ping, websocket, balance, last tx)
 
 WARNING HIGH RISK DISCLAIMER: Trading on decentralised exchanges involves
 significant risk of loss. Use this software at your own risk.
@@ -36,6 +37,10 @@ from xrpl.asyncio.account import get_balance
 from xrpl.models.transactions import OfferCreate, OfferCreateFlag
 from xrpl.models.requests import Ping, Tx, Subscribe, StreamParameter
 from xrpl.wallet import Wallet
+
+# Telegram imports
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler
 
 load_dotenv()
 
@@ -103,9 +108,29 @@ def save_seen_tokens(tokens: set):
         json.dump(list(tokens), f, indent=2)
 
 # ---------------------------------------------------------------------------
-# Telegram push notifications
+# Telegram UI Helpers (Buttons & Push Notifications)
 # ---------------------------------------------------------------------------
 _tg_app = None
+
+def get_control_keyboard():
+    """Generates clean, instant 1-tap control buttons."""
+    sniper_btn = (
+        InlineKeyboardButton("⏸ Pause Sniper", callback_data="pause")
+        if state.sniper_active
+        else InlineKeyboardButton("🟢 Resume Sniper", callback_data="resume")
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("🩺 Health Check", callback_data="check"),
+            InlineKeyboardButton("📊 Bot Status", callback_data="status")
+        ],
+        [sniper_btn],
+        [
+            InlineKeyboardButton("🎯 Target: +100%", callback_data="target_100"),
+            InlineKeyboardButton("🎯 Target: +200%", callback_data="target_200")
+        ]
+    ]
+    return InlineKeyboardMarkup(keyboard)
 
 async def send_telegram(message: str):
     if _tg_app and TELEGRAM_CHAT_ID:
@@ -149,7 +174,6 @@ async def sell_token(client, currency: str, issuer: str) -> str:
     return tx_hash
 
 async def get_price(client, currency: str, issuer: str) -> float:
-    """Return current token price in XRP."""
     return state.buy_amount_xrp
 
 async def monitor_and_sell(client, currency: str, issuer: str):
@@ -193,8 +217,8 @@ async def handle_new_token(tx: Dict[str, Any], seen: set):
     print(f"🚀 New token: {currency}  issuer={issuer[:8]}...")
 
     link = f"https://xrpdex.fun/{currency}/{issuer}"
-    notif = (f"🚀 <b>New token launched!</b>\n"
-             f"<b>Code:</b> {currency}\n"
+    notif = (f"🚀 <b>New Token Launch!</b>\n"
+             f"<b>Name:</b> {currency}\n"
              f"<b>Issuer:</b> <code>{issuer}</code>\n"
              f"<b>Link:</b> {link}\n"
              f"<b>Sniper:</b> {'🟢 Buying...' if state.sniper_active else '⏸ Paused'}")
@@ -259,18 +283,18 @@ async def check_xrpl_ping() -> str:
 async def check_websocket() -> str:
     if state.ws_client and state.ws_client.is_open():
         return "WebSocket: ✅ Connected"
-    return "WebSocket: ❌ Not connected / closed"
+    return "WebSocket: ❌ Not connected"
 
 async def check_wallet_balance() -> str:
     try:
         rpc = state.rpc_client or AsyncJsonRpcClient(HTTP_URL)
         drops = await get_balance(wallet.classic_address, rpc)
         xrp = int(drops) / 1_000_000
-        return f"Wallet Balance: {xrp:.4f} XRP ({wallet.classic_address})"
+        return f"Wallet: 💰 {xrp:.4f} XRP"
     except Exception as e:
         err_str = str(e)
         if "actNotFound" in err_str or "Account not found" in err_str:
-            return f"Wallet Balance: 0.0000 XRP (Not yet funded on ledger)\nAddress: {wallet.classic_address}"
+            return f"Wallet: 0.0000 XRP (Need min 10 XRP to activate)"
         return f"Wallet Balance: ❌ {e}"
 
 async def check_last_tx() -> str:
@@ -281,71 +305,95 @@ async def check_last_tx() -> str:
         resp = await rpc.request(Tx(transaction=state.last_tx_hash))
         if resp.is_successful() and resp.result.get("validated"):
             h = state.last_tx_hash[:12]
-            return f"Last Tx: ✅ Validated (hash: {h}...)"
+            return f"Last Tx: ✅ Validated ({h}...)"
         return "Last Tx: ⏳ Not yet validated"
     except Exception as e:
         return f"Last Tx: ❌ {e}"
 
 # ---------------------------------------------------------------------------
-# Telegram command handlers
+# Telegram command & callback handlers
 # ---------------------------------------------------------------------------
+async def cmd_start(update, context):
+    text = (
+        "⚡ <b>XRP Sniper Control Panel</b>\n\n"
+        f"• <b>Status:</b> {'🟢 Active' if state.sniper_active else '⏸ Paused'}\n"
+        f"• <b>Target:</b> <b>+{int((state.profit_targets[0]-1)*100)}%</b>\n"
+        f"• <b>Buy Size:</b> <b>{state.buy_amount_xrp} XRP</b>\n"
+        f"• <b>Wallet:</b> <code>{wallet.classic_address}</code>\n\n"
+        "Tap a button for instant action:"
+    )
+    await update.message.reply_text(text, reply_markup=get_control_keyboard(), parse_mode="HTML")
+
 async def cmd_status(update, context):
     uptime = int(time.time() - state.start_time)
     h, m, s = uptime // 3600, (uptime % 3600) // 60, uptime % 60
     sniper_icon = "🟢 Active" if state.sniper_active else "⏸ Paused"
     ws_icon     = "✅ Connected" if state.ws_connected else "❌ Disconnected"
     text = (
-        f"<b>🤖 XRP Sniper Status</b>\n"
-        f"━━━━━━━━━━━━━━━━\n"
-        f"Sniper: {sniper_icon}\n"
-        f"WebSocket: {ws_icon}\n"
-        f"Tokens Sniped: <b>{state.snipe_count}</b>\n"
-        f"Profit Target: <b>{state.profit_pct}</b>\n"
-        f"Buy Amount: <b>{state.buy_amount_xrp} XRP</b>\n"
-        f"Wallet: <code>{wallet.classic_address}</code>\n"
-        f"Uptime: {h:02d}h {m:02d}m {s:02d}s"
+        f"<b>📊 XRP Sniper Status</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Sniper: {sniper_icon}\n"
+        f"• Stream: {ws_icon}\n"
+        f"• Sniped: <b>{state.snipe_count} tokens</b>\n"
+        f"• Target: <b>{state.profit_pct}</b>\n"
+        f"• Buy Size: <b>{state.buy_amount_xrp} XRP</b>\n"
+        f"• Wallet: <code>{wallet.classic_address}</code>\n"
+        f"• Uptime: {h:02d}h {m:02d}m {s:02d}s"
     )
-    await update.message.reply_text(text, parse_mode="HTML")
+    await update.message.reply_text(text, reply_markup=get_control_keyboard(), parse_mode="HTML")
 
 async def cmd_pause(update, context):
     state.sniper_active = False
     await update.message.reply_text(
-        "⏸ Sniper <b>paused</b>. Notifications and manual trades still active.",
+        "⏸ Sniper <b>paused</b>. Auto-buy stopped.",
+        reply_markup=get_control_keyboard(),
         parse_mode="HTML"
     )
 
 async def cmd_resume(update, context):
     state.sniper_active = True
     await update.message.reply_text(
-        "🟢 Sniper <b>resumed</b>. Watching for new tokens...",
+        "🟢 Sniper <b>active</b>. Watching for new launches...",
+        reply_markup=get_control_keyboard(),
         parse_mode="HTML"
     )
 
 async def cmd_target(update, context):
     args = context.args
     if not args:
-        await update.message.reply_text("Usage: /target 100  or  /target 200")
+        await update.message.reply_text("Usage: /target 100  or  /target 200", reply_markup=get_control_keyboard())
         return
     try:
         pct = int(args[0])
         if pct not in (100, 200):
             raise ValueError
     except ValueError:
-        await update.message.reply_text("❌ Only 100 or 200 are supported.")
+        await update.message.reply_text("❌ Only 100 or 200 are supported.", reply_markup=get_control_keyboard())
         return
     multiplier = 1 + pct / 100
     state.profit_targets = [multiplier]
     await update.message.reply_text(
-        f"🎯 Profit target updated to <b>+{pct}%</b> (×{multiplier})",
+        f"🎯 Profit target set to <b>+{pct}%</b>",
+        reply_markup=get_control_keyboard(),
         parse_mode="HTML"
     )
 
+async def cmd_check(update, context):
+    ping_line = await check_xrpl_ping()
+    ws_line   = await check_websocket()
+    bal_line  = await check_wallet_balance()
+    tx_line   = await check_last_tx()
+    sniper_state = "🟢 Active" if state.sniper_active else "⏸ Paused"
+    target_line  = f"Sniper: {sniper_state} | Target: {state.profit_pct}"
+
+    report = "\n".join([ping_line, ws_line, bal_line, tx_line, target_line])
+    await update.message.reply_text(f"<pre>{report}</pre>", reply_markup=get_control_keyboard(), parse_mode="HTML")
+
 async def cmd_buy(update, context):
-    """Usage: /buy CURRENCY ISSUER AMOUNT"""
     args = context.args
     if len(args) < 3:
         await update.message.reply_text(
-            "Usage: /buy &lt;CURRENCY&gt; &lt;ISSUER&gt; &lt;XRP_AMOUNT&gt;",
+            "<b>Usage:</b> <code>/buy TOKEN ISSUER AMOUNT</code>\nExample: <code>/buy MAG r... 10</code>",
             parse_mode="HTML"
         )
         return
@@ -357,24 +405,23 @@ async def cmd_buy(update, context):
         return
     client = state.ws_client or state.rpc_client
     if client is None:
-        await update.message.reply_text("❌ Client not ready. Run `python bot.py run` first.")
+        await update.message.reply_text("❌ Client not ready.")
         return
     await update.message.reply_text(f"⏳ Buying {amount} XRP of {currency}...")
     try:
         tx_hash = await buy_token(client, currency, issuer, amount_xrp=amount)
         await update.message.reply_text(
-            f"✅ <b>Buy submitted!</b>\nToken: {currency}\nTx: <code>{tx_hash}</code>",
+            f"✅ <b>Buy Submitted!</b>\nToken: {currency}\nTx: <code>{tx_hash}</code>",
             parse_mode="HTML"
         )
     except Exception as e:
         await update.message.reply_text(f"❌ Buy failed: {e}")
 
 async def cmd_sell(update, context):
-    """Usage: /sell CURRENCY ISSUER"""
     args = context.args
     if len(args) < 2:
         await update.message.reply_text(
-            "Usage: /sell &lt;CURRENCY&gt; &lt;ISSUER&gt;",
+            "<b>Usage:</b> <code>/sell TOKEN ISSUER</code>\nExample: <code>/sell MAG r...</code>",
             parse_mode="HTML"
         )
         return
@@ -387,40 +434,75 @@ async def cmd_sell(update, context):
     try:
         tx_hash = await sell_token(client, currency, issuer)
         await update.message.reply_text(
-            f"💸 <b>Sell submitted!</b>\nToken: {currency}\nTx: <code>{tx_hash}</code>",
+            f"💸 <b>Sell Submitted!</b>\nToken: {currency}\nTx: <code>{tx_hash}</code>",
             parse_mode="HTML"
         )
     except Exception as e:
         await update.message.reply_text(f"❌ Sell failed: {e}")
 
-async def cmd_check(update, context):
-    await update.message.reply_text("🔍 Running health checks...")
+async def on_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
 
-    ping_line = await check_xrpl_ping()
-    ws_line   = await check_websocket()
-    bal_line  = await check_wallet_balance()
-    tx_line   = await check_last_tx()
+    if data == "check":
+        ping_line = await check_xrpl_ping()
+        ws_line   = await check_websocket()
+        bal_line  = await check_wallet_balance()
+        tx_line   = await check_last_tx()
+        sniper_state = "🟢 Active" if state.sniper_active else "⏸ Paused"
+        target_line  = f"Sniper: {sniper_state} | Target: {state.profit_pct}"
+        report = "\n".join([ping_line, ws_line, bal_line, tx_line, target_line])
+        await query.message.reply_text(f"<pre>{report}</pre>", reply_markup=get_control_keyboard(), parse_mode="HTML")
 
-    sniper_state = "🟢 Active" if state.sniper_active else "⏸ Paused"
-    target_line  = f"Sniper: {sniper_state} | Target: {state.profit_pct}"
+    elif data == "status":
+        uptime = int(time.time() - state.start_time)
+        h, m, s = uptime // 3600, (uptime % 3600) // 60, uptime % 60
+        sniper_icon = "🟢 Active" if state.sniper_active else "⏸ Paused"
+        ws_icon     = "✅ Connected" if state.ws_connected else "❌ Disconnected"
+        text = (
+            f"<b>📊 XRP Sniper Status</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"• Sniper: {sniper_icon}\n"
+            f"• Stream: {ws_icon}\n"
+            f"• Sniped: <b>{state.snipe_count} tokens</b>\n"
+            f"• Target: <b>{state.profit_pct}</b>\n"
+            f"• Buy Size: <b>{state.buy_amount_xrp} XRP</b>\n"
+            f"• Wallet: <code>{wallet.classic_address}</code>\n"
+            f"• Uptime: {h:02d}h {m:02d}m {s:02d}s"
+        )
+        await query.message.reply_text(text, reply_markup=get_control_keyboard(), parse_mode="HTML")
 
-    report = "\n".join([ping_line, ws_line, bal_line, tx_line, target_line])
-    await update.message.reply_text(f"<pre>{report}</pre>", parse_mode="HTML")
+    elif data == "pause":
+        state.sniper_active = False
+        await query.message.reply_text("⏸ Sniper <b>paused</b>.", reply_markup=get_control_keyboard(), parse_mode="HTML")
+
+    elif data == "resume":
+        state.sniper_active = True
+        await query.message.reply_text("🟢 Sniper <b>active</b>.", reply_markup=get_control_keyboard(), parse_mode="HTML")
+
+    elif data == "target_100":
+        state.profit_targets = [2.0]
+        await query.message.reply_text("🎯 Target set to <b>+100%</b>", reply_markup=get_control_keyboard(), parse_mode="HTML")
+
+    elif data == "target_200":
+        state.profit_targets = [3.0]
+        await query.message.reply_text("🎯 Target set to <b>+200%</b>", reply_markup=get_control_keyboard(), parse_mode="HTML")
 
 # ---------------------------------------------------------------------------
-# Entry point
+# Telegram App Setup
 # ---------------------------------------------------------------------------
 def build_telegram_app():
-    from telegram.ext import ApplicationBuilder, CommandHandler
-
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start",  cmd_start))
+    app.add_handler(CommandHandler("check",  cmd_check))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("pause",  cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(CommandHandler("target", cmd_target))
     app.add_handler(CommandHandler("buy",    cmd_buy))
     app.add_handler(CommandHandler("sell",   cmd_sell))
-    app.add_handler(CommandHandler("check",  cmd_check))
+    app.add_handler(CallbackQueryHandler(on_callback))
     return app
 
 async def main():
@@ -430,8 +512,22 @@ async def main():
         _tg_app = build_telegram_app()
         await _tg_app.initialize()
         await _tg_app.start()
+
+        # Set native Telegram menu button
+        commands = [
+            BotCommand("start",  "⚡ Instant Action Menu"),
+            BotCommand("check",  "🩺 Live Health Check"),
+            BotCommand("status", "📊 Bot Status & Stats"),
+            BotCommand("pause",  "⏸ Pause Sniper"),
+            BotCommand("resume", "🟢 Resume Sniper"),
+            BotCommand("target", "🎯 Change Target (100/200)"),
+            BotCommand("buy",    "🛒 Manual Buy"),
+            BotCommand("sell",   "💰 Manual Sell"),
+        ]
+        await _tg_app.bot.set_my_commands(commands)
+
         await _tg_app.updater.start_polling()
-        print("🤖 Telegram bot polling started.")
+        print("🤖 Telegram bot menu & polling started.")
     else:
         print("⚠️  Telegram disabled (no TELEGRAM_BOT_TOKEN).")
 
