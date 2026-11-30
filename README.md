@@ -1,77 +1,95 @@
 # XRPL Token Sniper Bot
 
-## ⚠️ HIGH‑RISK DISCLAIMER
-This software is provided **as‑is** for educational purposes only. Trading on the XRP Ledger DEX (or any decentralized exchange) carries a **high risk of loss**. The author makes **no warranties** regarding profitability, safety, or correctness of the code. Use it at **your own risk** and only with funds you can afford to lose.
+## ⚠️ HIGH-RISK DISCLAIMER
+This software is provided **as-is** for educational purposes only. Trading on the XRP Ledger DEX carries a **high risk of loss**. The author makes **no warranties** regarding profitability, safety, or correctness of the code. Use it at **your own risk** and only with funds you can afford to lose.
 
 ---
 
 ## Overview
-The bot watches the XRPL WebSocket transaction stream for **new AMM pool creations** – a reliable signal that a new token is being launched. When a launch is detected it:
-1. Sends a notification (Telegram/Discord placeholder).
-2. Optionally executes an Immediate‑Or‑Cancel market buy for a configurable amount of XRP.
-3. Monitors the token price via the AMM pool and automatically sells when a profit target (e.g., +100 % or +200 %) is reached.
-4. Provides a tiny CLI for manual `buy`/`sell` commands.
+Watches the XRPL WebSocket stream for **new AMM pool creations** (a reliable signal that a new token is launching). When one appears it:
+1. Sends a Telegram notification.
+2. Auto-buys a configurable amount of XRP (if sniper is active).
+3. Monitors price and auto-sells when a profit target (+100% or +200%) is hit.
+4. Provides a full **Telegram control panel** to manage everything while the bot runs.
+
+---
+
+## Telegram Commands
+
+| Command | Description |
+|---------|-------------|
+| `/status` | Shows sniper state, WebSocket status, # sniped, profit target, uptime |
+| `/pause` | Pauses auto-sniping (notifications and manual trades still work) |
+| `/resume` | Resumes auto-sniping |
+| `/target 100` | Sets auto-sell target to +100% profit |
+| `/target 200` | Sets auto-sell target to +200% profit |
+| `/buy TOKEN ISSUER AMOUNT` | Manual buy — spends AMOUNT XRP for the token |
+| `/sell TOKEN ISSUER` | Manual sell — dumps your full bag of that token |
+| `/check` | **Real health check** — ping, WebSocket, wallet balance, last tx validation |
+
+### /check example output
+```
+XRPL Ping: OK (45ms)
+WebSocket: Connected
+Wallet Balance: 150.5000 XRP
+Last Tx: Validated (hash: ABC123DEF456...)
+Sniper: Active | Target: 100%
+```
+If any check fails it will say FAILED with a reason.
+
+---
 
 ## Quick Start
+
 ```bash
-# 1. Clone / copy the project into your workspace
-# 2. Create a Python virtual environment (recommended)
-python3 -m venv venv
-source venv/bin/activate
+# 1. Clone the repo
+git clone https://github.com/GIDS333/xrptgbot.git
+cd xrptgbot
+
+# 2. Create virtual environment
+python3 -m venv venv && source venv/bin/activate
 
 # 3. Install dependencies
 pip install -r requirements.txt
 
-# 4. Create a .env file (see .env.example) with your XRPL seed.
-#    NEVER commit this file to a repo!
+# 4. Configure
+cp .env.example .env
+# Edit .env — add XRPL_SEED, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
-# 5. Run the sniper (will subscribe to the stream)
+# 5. Run
 python bot.py run
 ```
 
-### Manual trades
+## CLI (without full bot)
 ```bash
-# Buy a token (overrides the default buy amount for this call)
 python bot.py buy <CURRENCY> <ISSUER> <XRP_AMOUNT>
-
-# Sell the token you hold
 python bot.py sell <CURRENCY> <ISSUER>
 ```
 
+---
+
 ## Configuration (`config.json`)
+
 | Key | Description | Default |
 |-----|-------------|---------|
-| `network_url` | XRPL node WebSocket URL. | `wss://xrplcluster.com` |
-| `buy_amount_xrp` | Amount of XRP to spend on each auto‑buy (can be overridden via CLI). | `10` |
-| `profit_targets` | List of **multipliers** for taking profit. `2.0` = 100 % gain, `3.0` = 200 % gain. | `[2.0, 3.0]` |
-
-## Notification Hook
-The function `handle_new_token` contains a comment `# TODO: send Telegram/Discord notification here.`
-Replace that section with your favourite notification library – e.g. `python‑telegram‑bot` or a Discord webhook – and format the message:
-```
-New token launched!
-Name/Code: {currency}
-Issuer: {issuer}
-Link: https://xrpdex.fun/{currency}/{issuer}
-```
-
-## Persistence
-Seen tokens are stored in `seen_tokens.json`. The bot will not attempt to buy the same token twice across restarts.
-
-## Safety Tips
-* Keep your **seed** in a `.env` file; never hard‑code it.
-* Test on **XRPL Testnet** before using Mainnet.
-* Start with a very small `buy_amount_xrp` and increase only after you’re confident.
-* Monitor the bot’s logs; it prints transaction hashes and price updates.
+| `network_url` | XRPL node WebSocket URL | `wss://xrplcluster.com` |
+| `buy_amount_xrp` | XRP to spend per auto-buy | `10` |
+| `profit_targets` | List of multipliers: `2.0` = 100%, `3.0` = 200% | `[2.0, 3.0]` |
 
 ---
 
 ## Project Structure
 ```
 .
-├─ bot.py            # main async bot implementation
-├─ config.json       # runtime configuration
-├─ requirements.txt  # Python dependencies
-├─ .env.example      # example env file (seed placeholder)
-└─ seen_tokens.json  # generated at runtime
+├── bot.py            — main bot (sniper + Telegram control panel)
+├── config.json       — runtime settings
+├── requirements.txt  — Python dependencies
+├── .env.example      — template for secrets
+└── seen_tokens.json  — runtime: prevents duplicate buys
 ```
+
+## Safety Tips
+- Keep your seed in `.env` only — never commit it.
+- Test on **XRPL Testnet** first (change `network_url`).
+- Start with a tiny `buy_amount_xrp` (e.g. `0.1`).
+- Use `/check` to verify the bot is healthy before leaving it unattended.

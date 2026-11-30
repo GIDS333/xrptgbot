@@ -1,28 +1,43 @@
 #!/usr/bin/env python3
-"""XRPL Token Sniper Bot
+"""XRPL Token Sniper Bot — with Telegram Control Panel
 
-This bot monitors the XRPL WebSocket stream for new AMM pools (token launches).
-When a new token is detected it can automatically buy a configurable amount of XRP
-and later sell when a profit target is reached. It also sends notifications to
-Telegram/Discord (placeholder) and provides a simple CLI for manual trades.
+Monitors the XRPL WebSocket stream for new AMM pool creations (token launches).
+On detection it can auto-buy, monitor price, and auto-sell at a profit target.
+A full Telegram command panel lets you control the bot while it runs.
 
-⚠️ HIGH RISK DISCLAIMER: Trading on decentralized exchanges involves
-significant risk of loss. Use this software at your own risk. The author
-provides no guarantee of profitability.
+Commands:
+  /status   — bot state overview
+  /pause    — pause auto-sniping (keeps notifications + manual trades)
+  /resume   — resume auto-sniping
+  /target X — change profit target while running (100 or 200)
+  /buy TOKEN ISSUER AMOUNT — manual buy
+  /sell TOKEN ISSUER       — manual sell
+  /check    — real health checks (ping, websocket, balance, last tx)
+
+WARNING HIGH RISK DISCLAIMER: Trading on decentralised exchanges involves
+significant risk of loss. Use this software at your own risk.
+The author provides no guarantee of profitability.
 """
 
 import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Optional, List
 
 from dotenv import load_dotenv
+
+# XRPL imports
 from xrpl.asyncio.clients import AsyncWebsocketClient, AsyncJsonRpcClient
-from xrpl.models.transactions import OfferCreate
 from xrpl.asyncio.transaction import safe_sign_and_submit_transaction
+from xrpl.asyncio.account import get_balance
+from xrpl.models.transactions import OfferCreate
+from xrpl.models.requests import Ping, Tx
 from xrpl.wallet import Wallet
+
+load_dotenv()
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -30,47 +45,53 @@ from xrpl.wallet import Wallet
 CONFIG_PATH = Path(__file__).parent / "config.json"
 SEEN_TOKENS_PATH = Path(__file__).parent / "seen_tokens.json"
 
-load_dotenv()  # loads .env from project root
-
-# Required env vars
 SEED = os.getenv("XRPL_SEED")
 if not SEED:
-    print("XRPL_SEED not set in .env file. Exiting.")
+    print("XRPL_SEED not set in .env — exiting.")
     sys.exit(1)
-# Optional Telegram notifications
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-# Initialize Bot if credentials are provided
-if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-    from telegram import Bot
-    tg_bot = Bot(token=TELEGRAM_BOT_TOKEN)
-else:
-    tg_bot = None
 
-async def send_telegram(message: str):
-    """Send a message via Telegram if bot is configured."""
-    if tg_bot:
-        try:
-            await tg_bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=message, parse_mode="HTML")
-        except Exception as e:
-            print(f"⚠️ Failed to send Telegram message: {e}")
+with open(CONFIG_PATH) as _f:
+    CONFIG = json.load(_f)
 
-# Load wallet (testnet/mainnet detected from config)
-with open(CONFIG_PATH) as f:
-    CONFIG = json.load(f)
+NETWORK_URL: str = CONFIG["network_url"]
+_buy_amount_xrp: float = float(CONFIG.get("buy_amount_xrp", 10))
+_profit_targets: List[float] = CONFIG.get("profit_targets", [2.0])
 
-NETWORK_URL = CONFIG["network_url"]
-BUY_AMOUNT_XRP = float(CONFIG.get("buy_amount_xrp", 10))
-PROFIT_TARGETS = CONFIG.get("profit_targets", [2.0])  # multiplier e.g., 2.0 = 100% profit
+wallet = Wallet(seed=SEED, sequence=0)
 
-wallet = Wallet(seed=SEED, sequence=0)  # sequence will be refreshed automatically
+TELEGRAM_BOT_TOKEN: Optional[str] = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID: Optional[str] = os.getenv("TELEGRAM_CHAT_ID")
+
+if not TELEGRAM_BOT_TOKEN:
+    print("TELEGRAM_BOT_TOKEN not set — Telegram commands disabled.")
 
 # ---------------------------------------------------------------------------
-# Helper persistence utilities
+# Shared bot state
+# ---------------------------------------------------------------------------
+class BotState:
+    def __init__(self):
+        self.sniper_active: bool = True
+        self.ws_connected: bool = False
+        self.snipe_count: int = 0
+        self.buy_amount_xrp: float = _buy_amount_xrp
+        self.profit_targets: List[float] = list(_profit_targets)
+        self.last_tx_hash: Optional[str] = None
+        self.rpc_client: Optional[AsyncJsonRpcClient] = None
+        self.ws_client: Optional[AsyncWebsocketClient] = None
+        self.start_time: float = time.time()
+
+    @property
+    def profit_pct(self) -> str:
+        return ", ".join(f"{int((m-1)*100)}%" for m in self.profit_targets)
+
+state = BotState()
+
+# ---------------------------------------------------------------------------
+# Persistence helpers
 # ---------------------------------------------------------------------------
 def load_seen_tokens() -> set:
     if SEEN_TOKENS_PATH.exists():
-        return set(json.load(SEEN_TOKENS_PATH))
+        return set(json.load(open(SEEN_TOKENS_PATH)))
     return set()
 
 def save_seen_tokens(tokens: set):
@@ -78,74 +99,86 @@ def save_seen_tokens(tokens: set):
         json.dump(list(tokens), f, indent=2)
 
 # ---------------------------------------------------------------------------
-# Core logic
+# Telegram push notifications
 # ---------------------------------------------------------------------------
-async def buy_token(client: AsyncJsonRpcClient, currency: str, issuer: str) -> str:
-    """Create an ImmediateOrCancel OfferCreate to buy the token with XRP.
+_tg_app = None
 
-    Returns the transaction hash.
-    """
-    # Convert XRP amount to drops (1 XRP = 1_000_000 drops)
-    xrp_drops = int(BUY_AMOUNT_XRP * 1_000_000)
+async def send_telegram(message: str):
+    if _tg_app and TELEGRAM_CHAT_ID:
+        try:
+            await _tg_app.bot.send_message(
+                chat_id=TELEGRAM_CHAT_ID, text=message, parse_mode="HTML"
+            )
+        except Exception as e:
+            print(f"Telegram send failed: {e}")
+
+# ---------------------------------------------------------------------------
+# Core XRPL trade functions
+# ---------------------------------------------------------------------------
+async def buy_token(client: AsyncJsonRpcClient, currency: str, issuer: str,
+                    amount_xrp: Optional[float] = None) -> str:
+    xrp = amount_xrp if amount_xrp is not None else state.buy_amount_xrp
     offer = OfferCreate(
         account=wallet.classic_address,
-        taker_gets={"currency": "XRP", "value": str(BUY_AMOUNT_XRP)},
+        taker_gets={"currency": "XRP", "value": str(xrp)},
         taker_pays={"currency": currency, "issuer": issuer, "value": "0"},
-        flags=OfferCreate.Flags.IMMEDIATE_OR_CANCEL,
+        flags=0x00040000,  # tfImmediateOrCancel
     )
-    # Sign & submit
     response = await safe_sign_and_submit_transaction(offer, wallet, client)
-    return response.result.get("tx_json", {}).get("hash", "")
-
-async def get_price(client: AsyncJsonRpcClient, currency: str, issuer: str) -> float:
-    """Retrieve the current price of the token in XRP using the AMM pool.
-
-    This is a simplified placeholder – real implementation should query the
-    AMMInfo command or order book and compute the price.
-    """
-    # Placeholder: return a dummy price; replace with actual logic.
-    return BUY_AMOUNT_XRP  # pretend 1:1 for now
+    tx_hash = response.result.get("tx_json", {}).get("hash", "")
+    if tx_hash:
+        state.last_tx_hash = tx_hash
+    return tx_hash
 
 async def sell_token(client: AsyncJsonRpcClient, currency: str, issuer: str) -> str:
-    """Create an OfferCreate to sell the token back to XRP.
-    """
-    # Determine how much of the token we hold – placeholder assumes we bought exact amount.
-    # In a real bot you would query the account's trust line balance.
-    token_amount = "0"  # TODO: fetch actual balance
+    # TODO: replace "0" with actual trust-line balance via account_lines
+    token_amount = "0"
     offer = OfferCreate(
         account=wallet.classic_address,
         taker_gets={"currency": currency, "issuer": issuer, "value": token_amount},
         taker_pays={"currency": "XRP", "value": "0"},
-        flags=OfferCreate.Flags.IMMEDIATE_OR_CANCEL,
+        flags=0x00040000,  # tfImmediateOrCancel
     )
     response = await safe_sign_and_submit_transaction(offer, wallet, client)
-    return response.result.get("tx_json", {}).get("hash", "")
+    tx_hash = response.result.get("tx_json", {}).get("hash", "")
+    if tx_hash:
+        state.last_tx_hash = tx_hash
+    return tx_hash
+
+async def get_price(client: AsyncJsonRpcClient, currency: str, issuer: str) -> float:
+    """Return current token price in XRP. Placeholder — replace with AMM/book logic."""
+    return state.buy_amount_xrp
 
 async def monitor_and_sell(client: AsyncJsonRpcClient, currency: str, issuer: str):
-    """Watch the token price and sell when a profit target is reached."""
     entry_price = await get_price(client, currency, issuer)
-    target_prices = [entry_price * mult for mult in PROFIT_TARGETS]
-    print(f"Entry price for {currency}/{issuer[:6]}..: {entry_price} XRP")
+    targets = [entry_price * m for m in state.profit_targets]
+    print(f"Monitoring {currency} — entry {entry_price} XRP, targets {targets}")
     while True:
-        await asyncio.sleep(5)  # poll interval
-        current_price = await get_price(client, currency, issuer)
-        for target in target_prices:
-            if current_price >= target:
-                print(f"Target reached! Selling {currency} at {current_price} XRP")
+        await asyncio.sleep(5)
+        current = await get_price(client, currency, issuer)
+        for target in targets:
+            if current >= target:
+                pct = int(((current / entry_price) - 1) * 100)
+                print(f"Target hit! Selling {currency} at {current} XRP (+{pct}%)")
                 tx_hash = await sell_token(client, currency, issuer)
-                print(f"Sell transaction submitted: {tx_hash}")
+                msg = (f"<b>Auto-sell triggered!</b>\n"
+                       f"Token: <b>{currency}</b>\n"
+                       f"Price: {current} XRP (+{pct}%)\n"
+                       f"Tx: <code>{tx_hash}</code>")
+                await send_telegram(msg)
                 return
 
-async def handle_new_token(tx: Dict[str, Any], client_ws, client_rpc, seen: set):
-    """Process a transaction that may signal a new token launch."""
-    # Identify the token – for AMMCreate the currency and issuer are in the transaction.
-    if tx.get("TransactionType") == "AMMCreate":
-        currency = tx["Asset"].get("Currency")
-        issuer = tx["Asset"].get("Issuer")
-    elif tx.get("TransactionType") == "TrustSet":
-        # TrustSet may be part of token creation but we ignore for simplicity.
+# ---------------------------------------------------------------------------
+# Sniper listener
+# ---------------------------------------------------------------------------
+async def handle_new_token(tx: Dict[str, Any], seen: set):
+    if tx.get("TransactionType") != "AMMCreate":
         return
-    else:
+
+    asset = tx.get("Asset", {})
+    currency = asset.get("currency") or asset.get("Currency")
+    issuer   = asset.get("issuer")   or asset.get("Issuer")
+    if not currency or not issuer:
         return
 
     token_id = f"{currency}:{issuer}"
@@ -153,55 +186,282 @@ async def handle_new_token(tx: Dict[str, Any], client_ws, client_rpc, seen: set)
         return
     seen.add(token_id)
     save_seen_tokens(seen)
-    print(f"New token detected: {currency} issued by {issuer}")
-    # Send Telegram notification (if configured)
-    message = f"<b>New token launched!</b>\n<b>Name/Code:</b> {currency}\n<b>Issuer:</b> {issuer}\n<b>Link:</b> https://xrpdex.fun/{currency}/{issuer}" 
-    await send_telegram(message)
 
-    # Auto‑buy logic (configurable – here always buy)
-    await asyncio.sleep(1)  # brief stabilization delay
-    tx_hash = await buy_token(client_rpc, currency, issuer)
-    print(f"Bought {currency} – tx hash: {tx_hash}")
-    # Start price monitoring for profit taking
-    asyncio.create_task(monitor_and_sell(client_rpc, currency, issuer))
+    print(f"New token: {currency}  issuer={issuer[:8]}...")
+
+    link = f"https://xrpdex.fun/{currency}/{issuer}"
+    notif = (f"<b>New token launched!</b>\n"
+             f"<b>Code:</b> {currency}\n"
+             f"<b>Issuer:</b> <code>{issuer}</code>\n"
+             f"<b>Link:</b> {link}\n"
+             f"<b>Sniper:</b> {'Buying...' if state.sniper_active else 'Paused'}")
+    await send_telegram(notif)
+
+    if not state.sniper_active:
+        print("Sniper paused — skipping auto-buy.")
+        return
+
+    await asyncio.sleep(1)
+
+    client = state.rpc_client
+    if client is None:
+        return
+
+    tx_hash = await buy_token(client, currency, issuer)
+    state.snipe_count += 1
+    print(f"Bought {currency} — tx {tx_hash}")
+    await send_telegram(f"<b>Sniped {currency}</b> for {state.buy_amount_xrp} XRP\n"
+                        f"Tx: <code>{tx_hash}</code>")
+    asyncio.create_task(monitor_and_sell(client, currency, issuer))
 
 async def ws_listener():
     seen = load_seen_tokens()
-    async with AsyncWebsocketClient(NETWORK_URL) as client_ws, AsyncJsonRpcClient(NETWORK_URL) as client_rpc:
-        await client_ws.subscribe(["transactions"])
-        print("Subscribed to transactions stream…")
-        async for message in client_ws:
+    async with AsyncWebsocketClient(NETWORK_URL) as ws, \
+               AsyncJsonRpcClient(NETWORK_URL) as rpc:
+        state.ws_client  = ws
+        state.rpc_client = rpc
+        state.ws_connected = True
+
+        await ws.subscribe(["transactions"])
+        print(f"WebSocket connected to {NETWORK_URL}")
+        print("Watching for new AMM pools...")
+
+        async for message in ws:
             if message.get("type") != "transaction" or "transaction" not in message:
                 continue
             tx = message["transaction"]
-            if tx.get("TransactionType") in {"AMMCreate", "TrustSet"}:
-                asyncio.create_task(handle_new_token(tx, client_ws, client_rpc, seen))
+            if tx.get("TransactionType") == "AMMCreate":
+                asyncio.create_task(handle_new_token(tx, seen))
+
+    state.ws_connected = False
 
 # ---------------------------------------------------------------------------
-# Simple CLI for manual trades
+# /check health sub-routines
+# ---------------------------------------------------------------------------
+async def check_xrpl_ping() -> str:
+    try:
+        async with AsyncJsonRpcClient(NETWORK_URL) as c:
+            start = time.monotonic()
+            resp = await c.request(Ping())
+            ms = int((time.monotonic() - start) * 1000)
+            if resp.is_successful():
+                return f"XRPL Ping: OK ({ms}ms)"
+            return "XRPL Ping: Unexpected response"
+    except Exception as e:
+        return f"XRPL Ping: FAILED — {e}"
+
+async def check_websocket() -> str:
+    if state.ws_client and state.ws_client.is_open():
+        return "WebSocket: Connected"
+    return "WebSocket: Not connected / closed"
+
+async def check_wallet_balance() -> str:
+    try:
+        async with AsyncJsonRpcClient(NETWORK_URL) as c:
+            drops = await get_balance(wallet.classic_address, c)
+            xrp = int(drops) / 1_000_000
+            return f"Wallet Balance: {xrp:.4f} XRP"
+    except Exception as e:
+        return f"Wallet Balance: FAILED — {e}"
+
+async def check_last_tx() -> str:
+    if not state.last_tx_hash:
+        return "Last Tx: None yet"
+    try:
+        async with AsyncJsonRpcClient(NETWORK_URL) as c:
+            resp = await c.request(Tx(transaction=state.last_tx_hash))
+            if resp.is_successful() and resp.result.get("validated"):
+                h = state.last_tx_hash[:12]
+                return f"Last Tx: Validated (hash: {h}...)"
+            return "Last Tx: Not yet validated"
+    except Exception as e:
+        return f"Last Tx: FAILED — {e}"
+
+# ---------------------------------------------------------------------------
+# Telegram command handlers
+# ---------------------------------------------------------------------------
+async def cmd_status(update, context):
+    uptime = int(time.time() - state.start_time)
+    h, m, s = uptime // 3600, (uptime % 3600) // 60, uptime % 60
+    sniper_icon = "Active" if state.sniper_active else "Paused"
+    ws_icon     = "Connected" if state.ws_connected else "Disconnected"
+    text = (
+        f"<b>XRP Sniper Status</b>\n"
+        f"Sniper: {sniper_icon}\n"
+        f"WebSocket: {ws_icon}\n"
+        f"Tokens Sniped: <b>{state.snipe_count}</b>\n"
+        f"Profit Target: <b>{state.profit_pct}</b>\n"
+        f"Buy Amount: <b>{state.buy_amount_xrp} XRP</b>\n"
+        f"Uptime: {h:02d}h {m:02d}m {s:02d}s"
+    )
+    await update.message.reply_text(text, parse_mode="HTML")
+
+async def cmd_pause(update, context):
+    state.sniper_active = False
+    await update.message.reply_text(
+        "Sniper <b>paused</b>. Notifications and manual trades still active.",
+        parse_mode="HTML"
+    )
+
+async def cmd_resume(update, context):
+    state.sniper_active = True
+    await update.message.reply_text(
+        "Sniper <b>resumed</b>. Watching for new tokens...",
+        parse_mode="HTML"
+    )
+
+async def cmd_target(update, context):
+    args = context.args
+    if not args:
+        await update.message.reply_text("Usage: /target 100  or  /target 200")
+        return
+    try:
+        pct = int(args[0])
+        if pct not in (100, 200):
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("Only 100 or 200 are supported.")
+        return
+    multiplier = 1 + pct / 100
+    state.profit_targets = [multiplier]
+    await update.message.reply_text(
+        f"Profit target updated to <b>+{pct}%</b>",
+        parse_mode="HTML"
+    )
+
+async def cmd_buy(update, context):
+    """Usage: /buy CURRENCY ISSUER AMOUNT"""
+    args = context.args
+    if len(args) < 3:
+        await update.message.reply_text(
+            "Usage: /buy &lt;CURRENCY&gt; &lt;ISSUER&gt; &lt;XRP_AMOUNT&gt;",
+            parse_mode="HTML"
+        )
+        return
+    currency, issuer = args[0].upper(), args[1]
+    try:
+        amount = float(args[2])
+    except ValueError:
+        await update.message.reply_text("Amount must be a number.")
+        return
+    if state.rpc_client is None:
+        await update.message.reply_text("RPC client not ready. Start the bot with: python bot.py run")
+        return
+    await update.message.reply_text(f"Buying {amount} XRP of {currency}...")
+    try:
+        tx_hash = await buy_token(state.rpc_client, currency, issuer, amount_xrp=amount)
+        await update.message.reply_text(
+            f"<b>Buy submitted!</b>\nToken: {currency}\nTx: <code>{tx_hash}</code>",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        await update.message.reply_text(f"Buy failed: {e}")
+
+async def cmd_sell(update, context):
+    """Usage: /sell CURRENCY ISSUER"""
+    args = context.args
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Usage: /sell &lt;CURRENCY&gt; &lt;ISSUER&gt;",
+            parse_mode="HTML"
+        )
+        return
+    currency, issuer = args[0].upper(), args[1]
+    if state.rpc_client is None:
+        await update.message.reply_text("RPC client not ready.")
+        return
+    await update.message.reply_text(f"Selling {currency}...")
+    try:
+        tx_hash = await sell_token(state.rpc_client, currency, issuer)
+        await update.message.reply_text(
+            f"<b>Sell submitted!</b>\nToken: {currency}\nTx: <code>{tx_hash}</code>",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        await update.message.reply_text(f"Sell failed: {e}")
+
+async def cmd_check(update, context):
+    await update.message.reply_text("Running health checks...")
+
+    ping_line = await check_xrpl_ping()
+    ws_line   = await check_websocket()
+    bal_line  = await check_wallet_balance()
+    tx_line   = await check_last_tx()
+
+    sniper_state = "Active" if state.sniper_active else "Paused"
+    target_line  = f"Sniper: {sniper_state} | Target: {state.profit_pct}"
+
+    report = "\n".join([ping_line, ws_line, bal_line, tx_line, target_line])
+    await update.message.reply_text(f"<pre>{report}</pre>", parse_mode="HTML")
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+def build_telegram_app():
+    from telegram.ext import ApplicationBuilder, CommandHandler
+
+    app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("pause",  cmd_pause))
+    app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(CommandHandler("target", cmd_target))
+    app.add_handler(CommandHandler("buy",    cmd_buy))
+    app.add_handler(CommandHandler("sell",   cmd_sell))
+    app.add_handler(CommandHandler("check",  cmd_check))
+    return app
+
+async def main():
+    global _tg_app
+
+    if TELEGRAM_BOT_TOKEN:
+        _tg_app = build_telegram_app()
+        await _tg_app.initialize()
+        await _tg_app.start()
+        await _tg_app.updater.start_polling()
+        print("Telegram bot polling started.")
+    else:
+        print("Telegram disabled (no TELEGRAM_BOT_TOKEN).")
+
+    try:
+        await ws_listener()
+    finally:
+        if _tg_app:
+            await _tg_app.updater.stop()
+            await _tg_app.stop()
+            await _tg_app.shutdown()
+
+# ---------------------------------------------------------------------------
+# CLI wrapper (for one-off manual trades without the full bot)
 # ---------------------------------------------------------------------------
 def print_usage():
-    print("Usage:\n  python bot.py buy <CURRENCY> <ISSUER> <XRP_AMOUNT>\n  python bot.py sell <CURRENCY> <ISSUER>\n  python bot.py run   # start the sniper")
+    print(
+        "Usage:\n"
+        "  python bot.py run                        — start sniper + Telegram bot\n"
+        "  python bot.py buy <CURRENCY> <ISSUER> <XRP_AMOUNT>\n"
+        "  python bot.py sell <CURRENCY> <ISSUER>\n"
+    )
 
 async def cli_main():
-    if len(sys.argv) < 2:
-        print_usage()
+    if len(sys.argv) < 2 or sys.argv[1] == "run":
+        await main()
         return
+
     command = sys.argv[1].lower()
-    if command == "run":
-        await ws_listener()
-    elif command == "buy" and len(sys.argv) == 5:
+
+    if command == "buy" and len(sys.argv) == 5:
         currency, issuer, amount = sys.argv[2], sys.argv[3], float(sys.argv[4])
-        global BUY_AMOUNT_XRP
-        BUY_AMOUNT_XRP = amount
-        async with AsyncJsonRpcClient(NETWORK_URL) as client_rpc:
-            tx_hash = await buy_token(client_rpc, currency, issuer)
-            print(f"Buy order submitted: {tx_hash}")
+        async with AsyncJsonRpcClient(NETWORK_URL) as rpc:
+            state.rpc_client = rpc
+            tx = await buy_token(rpc, currency, issuer, amount_xrp=amount)
+            print(f"Buy submitted: {tx}")
+
     elif command == "sell" and len(sys.argv) == 4:
         currency, issuer = sys.argv[2], sys.argv[3]
-        async with AsyncJsonRpcClient(NETWORK_URL) as client_rpc:
-            tx_hash = await sell_token(client_rpc, currency, issuer)
-            print(f"Sell order submitted: {tx_hash}")
+        async with AsyncJsonRpcClient(NETWORK_URL) as rpc:
+            state.rpc_client = rpc
+            tx = await sell_token(rpc, currency, issuer)
+            print(f"Sell submitted: {tx}")
+
     else:
         print_usage()
 
