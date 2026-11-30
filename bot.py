@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""XRPL Token Sniper Bot — with USD Balance & Universal Command Recognition
+"""XRPL Token Sniper Bot — Exclusive XRPDEX.FUN Launch Watcher
 
-Monitors the XRPL WebSocket stream for new AMM pool creations (token launches).
-On detection it can auto-buy, monitor price, and auto-sell at a profit target.
-Shows XRP balance in USD with real-time conversion.
-Understands ANY input sent: slash commands, plain text, numbers, dollar amounts,
-status queries, or typo variations.
+Exclusively watches https://xrpdex.fun/ for brand new token launches.
+On detection, snipes the token with your configured buy size (in USD or XRP),
+sends instant notifications with xrpdex.fun links, and auto-sells at profit target.
 
 Commands & Triggers:
   /start, menu, help       — interactive control menu with 1-tap buttons
@@ -107,6 +105,7 @@ class BotState:
     def __init__(self):
         self.sniper_active: bool = True
         self.ws_connected: bool = False
+        self.xrpdex_connected: bool = False
         self.snipe_count: int = 0
         self.buy_amount_usd: float = _buy_amount_usd
         self.buy_amount_xrp: float = _buy_amount_xrp
@@ -134,7 +133,6 @@ state = BotState()
 # Wallet Balance in USD Helper
 # ---------------------------------------------------------------------------
 async def get_wallet_balance_details() -> Tuple[float, float, float, str]:
-    """Returns (xrp_amount, usd_value, xrp_price, display_string)"""
     price = await get_xrp_usd_price()
     try:
         rpc = state.rpc_client or AsyncJsonRpcClient(HTTP_URL)
@@ -265,58 +263,113 @@ async def monitor_and_sell(client, currency: str, issuer: str):
                 return
 
 # ---------------------------------------------------------------------------
-# Sniper listener
+# Exclusive XRPDEX.FUN Launch Watcher
 # ---------------------------------------------------------------------------
-async def handle_new_token(tx: Dict[str, Any], seen: set):
-    if tx.get("TransactionType") != "AMMCreate":
-        return
-
-    asset = tx.get("Asset", {})
-    currency = asset.get("currency") or asset.get("Currency")
-    issuer   = asset.get("issuer")   or asset.get("Issuer")
-    if not currency or not issuer:
-        return
-
-    token_id = f"{currency}:{issuer}"
-    if token_id in seen:
-        return
-    seen.add(token_id)
-    save_seen_tokens(seen)
-
-    print(f"🚀 New token: {currency}  issuer={issuer[:8]}...")
-
+async def handle_xrpdex_launch(t: Dict[str, Any]):
+    name = t.get("name") or "Token"
+    currency = t.get("currency")
+    issuer = t.get("issuer")
+    slug = t.get("slug") or f"{issuer}-{currency}"
+    amm_pool = t.get("AMM", "N/A")
+    creator = t.get("creator", "N/A")
+    
     amount_xrp, size_label = await state.get_current_buy_size()
-    link = f"https://xrpdex.fun/{currency}/{issuer}"
-    notif = (f"🚀 <b>New Token Launch!</b>\n"
-             f"<b>Name:</b> {currency}\n"
-             f"<b>Issuer:</b> <code>{issuer}</code>\n"
-             f"<b>Link:</b> {link}\n"
-             f"<b>Buy Size:</b> {size_label}\n"
-             f"<b>Sniper:</b> {'🟢 Buying...' if state.sniper_active else '⏸ Paused'}")
+    link = f"https://xrpdex.fun/token/{slug}"
+
+    print(f"🚀 New XRPDEX.FUN Launch: {name} ({currency[:8]}...) by {issuer}")
+
+    notif = (
+        f"🚀 <b>New Launch on XRPDEX.FUN!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Token:</b> <b>{name}</b> (<code>{currency[:8]}…</code>)\n"
+        f"• <b>Issuer:</b> <code>{issuer}</code>\n"
+        f"• <b>AMM Pool:</b> <code>{amm_pool}</code>\n"
+        f"• <b>Buy Size:</b> <b>{size_label}</b>\n"
+        f"• <b>Sniper:</b> {'🟢 Buying…' if state.sniper_active else '⏸ Paused'}\n\n"
+        f"🔗 <a href='{link}'>View on xrpdex.fun ↗</a>"
+    )
     await send_telegram(notif)
 
     if not state.sniper_active:
-        print("⏸  Sniper paused — skipping auto-buy.")
+        print(f"⏸  Sniper paused — skipping auto-buy for {name}.")
         return
 
-    await asyncio.sleep(1)
+    # Wait 1.5 seconds for initial pool liquidity confirmation
+    await asyncio.sleep(1.5)
 
     client = state.ws_client or state.rpc_client
     if client is None:
-        return
+        client = AsyncJsonRpcClient(HTTP_URL)
 
     try:
         tx_hash = await buy_token(client, currency, issuer, amount_xrp=amount_xrp)
         state.snipe_count += 1
-        print(f"✅ Bought {currency} ({size_label}) — tx {tx_hash}")
-        await send_telegram(f"✅ <b>Sniped {currency}</b> for {size_label}\n"
-                            f"Tx: <code>{tx_hash}</code>")
+        print(f"✅ Sniped {name} on xrpdex.fun ({size_label}) — tx {tx_hash}")
+        await send_telegram(
+            f"✅ <b>Sniped {name} on xrpdex.fun!</b>\n"
+            f"Spent: <b>{size_label}</b>\n"
+            f"Tx: <code>{tx_hash}</code>\n"
+            f"🔗 <a href='{link}'>View on xrpdex.fun</a>"
+        )
         asyncio.create_task(monitor_and_sell(client, currency, issuer))
     except Exception as e:
-        print(f"❌ Snipe failed: {e}")
+        print(f"❌ Snipe failed for {name}: {e}")
+        await send_telegram(f"❌ <b>Buy Failed for {name}:</b> {e}")
+
+async def xrpdex_launch_watcher():
+    """Polls https://xrpdex.fun/api/catalogue strictly for new launches."""
+    seen = load_seen_tokens()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)",
+        "Accept": "application/json",
+    }
+    print("👀 Watching https://xrpdex.fun/ for new token launches exclusively...")
+
+    is_initial_run = (len(seen) == 0)
+
+    while True:
+        try:
+            async with httpx.AsyncClient(headers=headers, timeout=6.0) as http_client:
+                r = await http_client.get("https://xrpdex.fun/api/catalogue?sort=dateon&order=desc&limit=15")
+                if r.status_code == 200:
+                    state.xrpdex_connected = True
+                    data = r.json()
+                    tokens = data.get("tokens", [])
+                    
+                    for t in tokens:
+                        currency = t.get("currency")
+                        issuer = t.get("issuer")
+                        if not currency or not issuer:
+                            continue
+                        token_id = f"{currency}:{issuer}"
+
+                        if is_initial_run:
+                            seen.add(token_id)
+                            continue
+
+                        if token_id in seen:
+                            continue
+
+                        seen.add(token_id)
+                        save_seen_tokens(seen)
+
+                        # Brand new launch from xrpdex.fun!
+                        asyncio.create_task(handle_xrpdex_launch(t))
+
+                    if is_initial_run:
+                        is_initial_run = False
+                        save_seen_tokens(seen)
+                        print(f"✅ Initialized with {len(seen)} existing tokens from xrpdex.fun. Now actively watching for new launches...")
+                else:
+                    state.xrpdex_connected = False
+        except Exception as e:
+            state.xrpdex_connected = False
+            print(f"⚠️  xrpdex.fun watcher notice: {e}")
+
+        await asyncio.sleep(2.0)
 
 async def ws_listener():
-    seen = load_seen_tokens()
+    """Keeps XRPL WebSocket stream alive for trade executions and health checks."""
     state.rpc_client = AsyncJsonRpcClient(HTTP_URL)
 
     while True:
@@ -326,18 +379,14 @@ async def ws_listener():
                 state.ws_connected = True
 
                 await ws.send(Subscribe(streams=[StreamParameter.TRANSACTIONS]))
-                print(f"🔗 WebSocket connected to {NETWORK_URL}")
-                print("👀 Watching for new AMM pools...")
+                print(f"🔗 XRPL WebSocket connected to {NETWORK_URL}")
 
                 async for message in ws:
-                    if message.get("type") != "transaction" or "transaction" not in message:
+                    if not message:
                         continue
-                    tx = message["transaction"]
-                    if tx.get("TransactionType") == "AMMCreate":
-                        asyncio.create_task(handle_new_token(tx, seen))
         except Exception as e:
             state.ws_connected = False
-            print(f"⚠️  WebSocket connection dropped: {e}. Reconnecting in 4s...")
+            print(f"⚠️  XRPL WebSocket dropped: {e}. Reconnecting in 4s...")
             await asyncio.sleep(4)
 
 # ---------------------------------------------------------------------------
@@ -357,8 +406,13 @@ async def check_xrpl_ping() -> str:
 
 async def check_websocket() -> str:
     if state.ws_client and state.ws_client.is_open():
-        return "WebSocket: ✅ Connected"
-    return "WebSocket: ❌ Not connected"
+        return "XRPL Stream: ✅ Connected"
+    return "XRPL Stream: ❌ Not connected"
+
+async def check_xrpdex_status() -> str:
+    if state.xrpdex_connected:
+        return "XRPDEX.FUN: ✅ Watching exclusively"
+    return "XRPDEX.FUN: ⏳ Connecting..."
 
 async def check_last_tx() -> str:
     if not state.last_tx_hash:
@@ -381,6 +435,7 @@ async def cmd_start(update, context):
     _, _, price, bal_str = await get_wallet_balance_details()
     text = (
         "⚡ <b>XRP Sniper Control Panel</b>\n\n"
+        f"• <b>Watch Source:</b> 🎯 <b>xrpdex.fun (Exclusive)</b>\n"
         f"• <b>Balance:</b> {bal_str}\n"
         f"• <b>Status:</b> {'🟢 Active' if state.sniper_active else '⏸ Paused'}\n"
         f"• <b>Buy Size:</b> <b>{size_label}</b>\n"
@@ -392,7 +447,6 @@ async def cmd_start(update, context):
     await update.message.reply_text(text, reply_markup=get_control_keyboard(), parse_mode="HTML")
 
 async def cmd_balance(update, context):
-    """Show detailed XRP balance in USD."""
     xrp, usd_val, price, bal_str = await get_wallet_balance_details()
     text = (
         "<b>💰 XRP Wallet Balance in USD</b>\n"
@@ -436,14 +490,16 @@ async def cmd_status(update, context):
     h, m, s = uptime // 3600, (uptime % 3600) // 60, uptime % 60
     sniper_icon = "🟢 Active" if state.sniper_active else "⏸ Paused"
     ws_icon     = "✅ Connected" if state.ws_connected else "❌ Disconnected"
+    dex_icon    = "🎯 xrpdex.fun (Exclusive)" if state.xrpdex_connected else "⏳ Connecting..."
     _, size_label = await state.get_current_buy_size()
     _, _, _, bal_str = await get_wallet_balance_details()
     text = (
         f"<b>📊 XRP Sniper Status</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Source: <b>{dex_icon}</b>\n"
         f"• Balance: {bal_str}\n"
         f"• Sniper: {sniper_icon}\n"
-        f"• Stream: {ws_icon}\n"
+        f"• XRPL Stream: {ws_icon}\n"
         f"• Sniped: <b>{state.snipe_count} tokens</b>\n"
         f"• Buy Size: <b>{size_label}</b>\n"
         f"• Target: <b>{state.profit_pct}</b>\n"
@@ -463,7 +519,7 @@ async def cmd_pause(update, context):
 async def cmd_resume(update, context):
     state.sniper_active = True
     await update.message.reply_text(
-        "🟢 Sniper <b>active</b>. Watching for new launches...",
+        "🟢 Sniper <b>active</b>. Watching https://xrpdex.fun/ for new launches...",
         reply_markup=get_control_keyboard(),
         parse_mode="HTML"
     )
@@ -491,6 +547,7 @@ async def cmd_target(update, context):
 async def cmd_check(update, context):
     ping_line = await check_xrpl_ping()
     ws_line   = await check_websocket()
+    dex_line  = await check_xrpdex_status()
     xrp, usd_val, price, _ = await get_wallet_balance_details()
     bal_line  = f"Wallet: {xrp:.4f} XRP (~${usd_val:.2f} USD)"
     tx_line   = await check_last_tx()
@@ -498,7 +555,7 @@ async def cmd_check(update, context):
     _, size_label = await state.get_current_buy_size()
     target_line  = f"Sniper: {sniper_state} | Size: {size_label} | Target: {state.profit_pct}"
 
-    report = "\n".join([ping_line, ws_line, bal_line, tx_line, target_line])
+    report = "\n".join([ping_line, ws_line, dex_line, bal_line, tx_line, target_line])
     await update.message.reply_text(f"<pre>{report}</pre>", reply_markup=get_control_keyboard(), parse_mode="HTML")
 
 async def cmd_buy(update, context):
@@ -506,7 +563,7 @@ async def cmd_buy(update, context):
     if len(args) < 2:
         await update.message.reply_text(
             "<b>Usage:</b> <code>/buy TOKEN ISSUER [AMOUNT]</code>\n"
-            "Example: <code>/buy MAG r... 10</code> (buys $10 worth)",
+            "Example: <code>/buy BLUE r... 10</code> (buys $10 worth)",
             parse_mode="HTML"
         )
         return
@@ -547,7 +604,7 @@ async def cmd_sell(update, context):
     args = getattr(context, "args", [])
     if len(args) < 2:
         await update.message.reply_text(
-            "<b>Usage:</b> <code>/sell TOKEN ISSUER</code>\nExample: <code>/sell MAG r...</code>",
+            "<b>Usage:</b> <code>/sell TOKEN ISSUER</code>\nExample: <code>/sell BLUE r...</code>",
             parse_mode="HTML"
         )
         return
@@ -647,6 +704,7 @@ async def handle_any_message(update, context):
     _, _, _, bal_str = await get_wallet_balance_details()
     reply = (
         f"⚡ <b>Ready!</b> Received: <code>{raw}</code>\n\n"
+        f"• <b>Watching:</b> 🎯 <b>xrpdex.fun exclusively</b>\n"
         f"• <b>Balance:</b> {bal_str}\n"
         f"• <b>Sniper:</b> {'🟢 Active' if state.sniper_active else '⏸ Paused'}\n"
         f"• <b>Buy Size:</b> <b>{size_label}</b>\n"
@@ -679,13 +737,14 @@ async def on_callback(update, context):
     elif data == "check":
         ping_line = await check_xrpl_ping()
         ws_line   = await check_websocket()
+        dex_line  = await check_xrpdex_status()
         xrp, usd_val, _, _ = await get_wallet_balance_details()
         bal_line  = f"Wallet: {xrp:.4f} XRP (~${usd_val:.2f} USD)"
         tx_line   = await check_last_tx()
         sniper_state = "🟢 Active" if state.sniper_active else "⏸ Paused"
         _, size_label = await state.get_current_buy_size()
         target_line  = f"Sniper: {sniper_state} | Size: {size_label} | Target: {state.profit_pct}"
-        report = "\n".join([ping_line, ws_line, bal_line, tx_line, target_line])
+        report = "\n".join([ping_line, ws_line, dex_line, bal_line, tx_line, target_line])
         await query.message.reply_text(f"<pre>{report}</pre>", reply_markup=get_control_keyboard(), parse_mode="HTML")
 
     elif data == "status":
@@ -693,14 +752,16 @@ async def on_callback(update, context):
         h, m, s = uptime // 3600, (uptime % 3600) // 60, uptime % 60
         sniper_icon = "🟢 Active" if state.sniper_active else "⏸ Paused"
         ws_icon     = "✅ Connected" if state.ws_connected else "❌ Disconnected"
+        dex_icon    = "🎯 xrpdex.fun (Exclusive)" if state.xrpdex_connected else "⏳ Connecting..."
         _, size_label = await state.get_current_buy_size()
         _, _, _, bal_str = await get_wallet_balance_details()
         text = (
             f"<b>📊 XRP Sniper Status</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"• Source: <b>{dex_icon}</b>\n"
             f"• Balance: {bal_str}\n"
             f"• Sniper: {sniper_icon}\n"
-            f"• Stream: {ws_icon}\n"
+            f"• XRPL Stream: {ws_icon}\n"
             f"• Sniped: <b>{state.snipe_count} tokens</b>\n"
             f"• Buy Size: <b>{size_label}</b>\n"
             f"• Target: <b>{state.profit_pct}</b>\n"
@@ -715,7 +776,7 @@ async def on_callback(update, context):
 
     elif data == "resume":
         state.sniper_active = True
-        await query.message.reply_text("🟢 Sniper <b>active</b>.", reply_markup=get_control_keyboard(), parse_mode="HTML")
+        await query.message.reply_text("🟢 Sniper <b>active</b>. Watching https://xrpdex.fun/...", reply_markup=get_control_keyboard(), parse_mode="HTML")
 
     elif data.startswith("size_"):
         val = float(data.split("_")[1])
@@ -771,7 +832,6 @@ async def main():
         await _tg_app.initialize()
         await _tg_app.start()
 
-        # Set native Telegram menu button
         commands = [
             BotCommand("start",   "⚡ Instant Action Menu"),
             BotCommand("balance", "💰 XRP Balance in USD"),
@@ -792,7 +852,11 @@ async def main():
         print("⚠️  Telegram disabled (no TELEGRAM_BOT_TOKEN).")
 
     try:
-        await ws_listener()
+        # Run both the exclusive xrpdex.fun launch watcher and the XRPL ledger stream
+        await asyncio.gather(
+            xrpdex_launch_watcher(),
+            ws_listener()
+        )
     finally:
         if _tg_app:
             await _tg_app.updater.stop()
