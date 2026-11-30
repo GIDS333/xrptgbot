@@ -34,7 +34,7 @@ from xrpl.asyncio.clients import AsyncWebsocketClient, AsyncJsonRpcClient
 from xrpl.asyncio.transaction import sign_and_submit
 from xrpl.asyncio.account import get_balance
 from xrpl.models.transactions import OfferCreate, OfferCreateFlag
-from xrpl.models.requests import Ping, Tx
+from xrpl.models.requests import Ping, Tx, Subscribe, StreamParameter
 from xrpl.wallet import Wallet
 
 load_dotenv()
@@ -228,7 +228,7 @@ async def ws_listener():
         state.ws_client  = ws
         state.ws_connected = True
 
-        await ws.subscribe(["transactions"])
+        await ws.send(Subscribe(streams=[StreamParameter.TRANSACTIONS]))
         print(f"🔗 WebSocket connected to {NETWORK_URL}")
         print("👀 Watching for new AMM pools...")
 
