@@ -1,5 +1,5 @@
 {
-  "network_url": "wss://xrplcluster.com",
+  "network_url": "wss://s1.ripple.com:51234",
   "buy_amount_usd": 10.0,
   "buy_amount_xrp": 10.0,
   "use_usd_size": true,

@@ -72,7 +72,7 @@ python bot.py sell <CURRENCY> <ISSUER>
 
 | Key | Description | Default |
 |-----|-------------|---------|
-| `network_url` | XRPL node WebSocket URL | `wss://xrplcluster.com` |
+| `network_url` | XRPL node WebSocket URL | `wss://s1.ripple.com:51234` |
 | `buy_amount_xrp` | XRP to spend per auto-buy | `10` |
 | `profit_targets` | List of multipliers: `2.0` = 100%, `3.0` = 200% | `[2.0, 3.0]` |
 
